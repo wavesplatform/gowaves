@@ -7,6 +7,7 @@ import (
 	"github.com/coocood/freecache"
 	"github.com/pkg/errors"
 	"github.com/wavesplatform/goleveldb/leveldb"
+	"github.com/wavesplatform/goleveldb/leveldb/filter"
 	"github.com/wavesplatform/goleveldb/leveldb/opt"
 	"github.com/wavesplatform/goleveldb/leveldb/util"
 
@@ -103,12 +104,20 @@ func initBloomFilter(kv *KeyVal, params BloomFilterParams) error {
 	return nil
 }
 
+// tableFilterBitsPerKey is the size of the bloom filters stored in the tables of LevelDB, it gives about 1% of
+// false positives.
+const tableFilterBitsPerKey = 10
+
 type KeyValParams struct {
 	CacheParams
 	BloomFilterParams
-	WriteBuffer            int
-	CompactionTableSize    int
-	CompactionTotalSize    int
+	WriteBuffer         int
+	CompactionTableSize int
+	// CompactionTotalSize is the size limit of the level 1 of LevelDB, each next level is 10 times bigger.
+	CompactionTotalSize int
+	// BlockCacheCapacity is the size of the cache of uncompressed blocks of the tables of LevelDB, in bytes.
+	// The cache holds the data blocks and the filter blocks of the tables. LevelDB default (8 MiB) is used if zero.
+	BlockCacheCapacity     int
 	OpenFilesCacheCapacity int
 	CompressionAlgo        CompressionAlgo
 }
@@ -127,7 +136,17 @@ func NewKeyVal(path string, params KeyValParams) (*KeyVal, error) {
 		WriteBuffer:            params.WriteBuffer,
 		CompactionTableSize:    params.CompactionTableSize,
 		CompactionTotalSize:    params.CompactionTotalSize,
+		BlockCacheCapacity:     params.BlockCacheCapacity,
 		OpenFilesCacheCapacity: openFilesCacheCapacity,
+		// The bloom filter of KeyVal rejects only the keys that were never written. The filters of tables let a
+		// lookup of an existing key skip the data blocks of the tables that do not contain the key, which are
+		// the tables of level 0 and of every level above the one that holds the key.
+		// The option doesn't change the DB format: the tables written without the filter are read as before, and
+		// the filter blocks are ignored if the option is removed.
+		Filter: filter.NewBloomFilter(tableFilterBitsPerKey),
+		// Seeks compaction rewrites the tables that are often looked up in vain. With the filters of tables such
+		// lookups are cheap, so the additional compactions are a waste of disk writes.
+		DisableSeeksCompaction: true,
 		Strict:                 opt.DefaultStrict | opt.StrictManifest,
 		Compression:            opt.Compression(params.CompressionAlgo),
 	}

@@ -362,3 +362,12 @@ func TestReadEntrySize(t *testing.T) {
 		assert.Zero(t, n, "bytes %x", b)
 	}
 }
+
+// countTotalSize returns the encoded size of the record, including the entity type byte.
+func (hr *historyRecord) countTotalSize() (int, error) {
+	property, ok := entityProperties(hr.entityType)
+	if !ok {
+		return 0, fmt.Errorf("bad entity type %v", hr.entityType)
+	}
+	return 1 + entriesSize(hr.entries, property.fixedSize), nil
+}

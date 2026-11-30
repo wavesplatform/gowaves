@@ -44,11 +44,8 @@ func newDefaultScriptTreeCache() *scriptTreeCache {
 	return newScriptTreeCache(scriptTreeCacheMaxEntries, scriptTreeCacheMaxBytes)
 }
 
-// parse returns the tree of the script, from the cache if possible. A nil cache parses the script every time.
+// parse returns the tree of the script, from the cache if possible.
 func (c *scriptTreeCache) parse(script []byte) (*ast.Tree, error) {
-	if c == nil {
-		return serialization.Parse(script)
-	}
 	key := sha256.Sum256(script)
 	if tree, ok := c.get(key); ok {
 		return tree, nil

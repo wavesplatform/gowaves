@@ -47,6 +47,16 @@ block numbers starting from it are known to be valid) are cached in `stateDB`. T
 number is cached until the next batch write or reset. The watermark changes only when blocks are rolled back:
 it is invalidated when a block is removed and again when the batch with the removal is written.
 
+##### CBOR encoding of hot records
+
+`balanceProfile`/`wavesBalanceRecord`, `assetBalanceRecord`, `assetConstInfo`, `leasing` and
+`scriptBasicInfoRecord` are encoded and decoded by the generated `cbor_gen.go` (the generator in `./generate`, a
+fork of cbor-gen). `appendCBOR` produces exactly the bytes `cbor.Marshal` produces, into a stack buffer sized by
+the generated `TCBORMaxSize` constant. When `decodeCBOR` rejects the input, the callers fall back to
+`cbor.Unmarshal`, so the on-disk format, decoding results and errors are unchanged. After changing any of these
+types run `go generate ./pkg/state` and commit the result, `TestCommittedFileIsUpToDate` fails on a stale file.
+All other records use fxamacker/cbor directly.
+
 ##### Buffer ownership of serialized records
 
 * Data entry records (`dataEntryRecord` in `accounts_data_storage.go`). The record bytes are exactly the value
@@ -73,7 +83,7 @@ Parsed RIDE trees are cached in two layers:
 
 * `scriptTreeCache` (`scripts_tree_cache.go`) is a bounded LRU keyed by the SHA-256 digest of the script bytes,
   limited by the number of entries and the total size of the script bytes. It is created once per state and
-  shared by `checkScript`, `newScriptBasicInfoRecord` and `scriptBytesToTree`. The same bytes always produce the
+  shared by `checkScript`, `newScriptBasicInfoRecord` and `scriptsStorage`. The same bytes always produce the
   same tree, so its entries never go stale. It is not cleared on rollbacks or UTX validation resets. Only
   successfully parsed scripts are cached. The cache is safe for concurrent use.
 * The address-keyed LRU of `scriptsStorage` is only a shortcut for DB reads. It is cleared on rollbacks and by
@@ -85,6 +95,22 @@ Tree ownership: the cache returns a shallow copy of the cached `ast.Tree`, so th
 tree's fields. The nodes are shared between all users of the same script and must not be modified. The only
 exception is the `Block` field of global declarations and callables, which the estimators set and the
 evaluator never reads. Because a cache belongs to one state, trees of another state are never touched.
+
+##### LevelDB options
+
+The options are set in `keyvalue.NewKeyVal`, the defaults are in `constants.go`. None of them changes the format
+of the DB, so they can be changed on an existing state.
+
+* Block cache (`DefaultBlockCacheCapacity`, 512 MiB, used by every utility that opens the state; only
+  the importer can change it, with the `-block-cache` option). The cache of `KeyVal` (freecache) holds whole
+  records, a miss of it reads a block of a table. Without the block cache every such read is a `pread`, a checksum
+  and a decompression. LevelDB default of 8 MiB is far too small for the state.
+* Bloom filters of tables (10 bits per key). The bloom filter of `KeyVal` rejects only the keys that were never
+  written. The filters of tables let a lookup of an existing key skip the data blocks of the tables of the upper
+  levels that do not contain the key. The filter blocks live in the block cache, so the filters need a big block
+  cache. The tables written before the option was set have no filters, they get them when compacted.
+* Seeks compaction is disabled, with the filters of tables the lookups it optimizes are cheap.
+* The size limit of level 1 (`DefaultCompactionTotalSize`) is intentionally small, see the comment on it.
 
 ##### Storage version and migrations
 

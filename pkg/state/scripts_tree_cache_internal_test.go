@@ -131,16 +131,6 @@ func TestScriptTreeCacheEvictsByBytes(t *testing.T) {
 	assert.Equal(t, uint64(len(scripts[1])+len(scripts[2])), c.l.bytesUsed)
 }
 
-func TestScriptTreeCacheNil(t *testing.T) {
-	var c *scriptTreeCache
-	script := decodeTreeCacheTestScript(t, treeCacheTestDApp)
-	expected, err := serialization.Parse(script)
-	require.NoError(t, err)
-	tree, err := c.parse(script)
-	require.NoError(t, err)
-	assert.Equal(t, expected, tree)
-}
-
 func TestScriptTreeCacheConcurrentAccess(t *testing.T) {
 	scripts := treeCacheTestScripts(t)
 	expected := make([]*ast.Tree, len(scripts))

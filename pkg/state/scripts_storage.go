@@ -22,15 +22,6 @@ const (
 
 var errEmptyScript = errors.New("empty script")
 
-// scriptBytesToTree parses the script using the content-keyed cache of trees. A nil cache parses every time.
-func scriptBytesToTree(trees *scriptTreeCache, script proto.Script) (*ast.Tree, error) {
-	tree, err := trees.parse(script)
-	if err != nil {
-		return nil, err
-	}
-	return tree, nil
-}
-
 type accountScripRecordForHashes struct {
 	addr   *proto.WavesAddress
 	script proto.Script
@@ -90,7 +81,7 @@ func newScriptBasicInfoRecord(
 	if scriptLen == 0 {
 		return scriptBasicInfoRecord{PK: pk, ScriptLen: scriptLen}, nil, nil
 	}
-	tree, err := scriptBytesToTree(trees, script)
+	tree, err := trees.parse(script)
 	if err != nil {
 		return scriptBasicInfoRecord{}, nil, errors.Wrapf(err, "failed to parse script bytes to tree for pk %q", pk.String())
 	}
@@ -109,7 +100,7 @@ func (r *scriptBasicInfoRecord) scriptExists() bool {
 }
 
 func (r *scriptBasicInfoRecord) marshalBinary() ([]byte, error) {
-	var buf [cborRecordBufSize]byte
+	var buf [scriptBasicInfoRecordCBORMaxSize]byte
 	return cborClone(r.appendCBOR(buf[:0])), nil
 }
 
@@ -266,7 +257,7 @@ func (ss *scriptsStorage) scriptAstFromRecordBytes(script proto.Script) (*ast.Tr
 		// Empty script = no script.
 		return nil, proto.ErrNotFound
 	}
-	return scriptBytesToTree(ss.trees, script)
+	return ss.trees.parse(script)
 }
 
 func (ss *scriptsStorage) newestScriptAstByKey(key []byte) (*ast.Tree, error) {

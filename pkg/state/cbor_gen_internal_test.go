@@ -15,7 +15,7 @@ import (
 	"github.com/wavesplatform/gowaves/pkg/ride/ast"
 )
 
-type cborFastRecord interface {
+type cborGenRecord interface {
 	appendCBOR(dst []byte) []byte
 	decodeCBOR(data []byte) bool
 	marshalBinary() ([]byte, error)
@@ -60,7 +60,7 @@ func cborRandDigest(r *rand.Rand) *crypto.Digest {
 	return d
 }
 
-func cborRandRecords(r *rand.Rand) []cborFastRecord {
+func cborRandRecords(r *rand.Rand) []cborGenRecord {
 	ai := &assetConstInfo{
 		Decimals:             uint8(cborRandUint64(r)),
 		IssueHeight:          cborRandUint64(r),
@@ -86,7 +86,7 @@ func cborRandRecords(r *rand.Rand) []cborFastRecord {
 		IsDApp:         r.IntN(2) == 0,
 	}
 	cborRandBytes(r, sr.PK[:])
-	return []cborFastRecord{
+	return []cborGenRecord{
 		&wavesBalanceRecord{balanceProfile{
 			Balance: cborRandUint64(r), LeaseIn: cborRandInt64(r), LeaseOut: cborRandInt64(r),
 			Deposit: cborRandUint64(r),
@@ -96,7 +96,7 @@ func cborRandRecords(r *rand.Rand) []cborFastRecord {
 	}
 }
 
-func cborEdgeRecords() []cborFastRecord {
+func cborEdgeRecords() []cborGenRecord {
 	maxDigest := crypto.Digest{}
 	for i := range maxDigest {
 		maxDigest[i] = 0xff
@@ -107,7 +107,7 @@ func cborEdgeRecords() []cborFastRecord {
 	copy(maxAddr[:], maxDigest[:])
 	var maxTail [proto.AssetIDTailSize]byte
 	copy(maxTail[:], maxDigest[:])
-	return []cborFastRecord{
+	return []cborGenRecord{
 		&wavesBalanceRecord{},
 		&wavesBalanceRecord{balanceProfile{
 			Balance: math.MaxUint64, LeaseIn: math.MaxInt64, LeaseOut: math.MaxInt64, Deposit: math.MaxUint64,
@@ -134,7 +134,7 @@ func cborEdgeRecords() []cborFastRecord {
 }
 
 // newEmptyLike returns a new zero record of the same type as rec.
-func newEmptyLike(t testing.TB, rec cborFastRecord) cborFastRecord {
+func newEmptyLike(t testing.TB, rec cborGenRecord) cborGenRecord {
 	switch rec.(type) {
 	case *wavesBalanceRecord:
 		return &wavesBalanceRecord{}
@@ -152,7 +152,7 @@ func newEmptyLike(t testing.TB, rec cborFastRecord) cborFastRecord {
 	}
 }
 
-func checkCBORFastRecord(t *testing.T, rec cborFastRecord) {
+func checkCBORGenRecord(t *testing.T, rec cborGenRecord) {
 	expected, err := cbor.Marshal(rec)
 	require.NoError(t, err)
 	actual, err := rec.marshalBinary()
@@ -162,30 +162,30 @@ func checkCBORFastRecord(t *testing.T, rec cborFastRecord) {
 	prefix := []byte{1, 2, 3}
 	assert.Equal(t, append(prefix, expected...), rec.appendCBOR(slices.Clip(prefix)))
 
-	fast := newEmptyLike(t, rec)
-	require.True(t, fast.decodeCBOR(actual), "fast decoder must accept canonical bytes of %T", rec)
-	assert.Equal(t, rec, fast)
+	gen := newEmptyLike(t, rec)
+	require.True(t, gen.decodeCBOR(actual), "generated decoder must accept canonical bytes of %T", rec)
+	assert.Equal(t, rec, gen)
 	slow := newEmptyLike(t, rec)
 	require.NoError(t, cbor.Unmarshal(actual, slow))
-	assert.Equal(t, slow, fast)
+	assert.Equal(t, slow, gen)
 }
 
-func TestCBORFastEdgeValues(t *testing.T) {
+func TestCBORGenEdgeValues(t *testing.T) {
 	for _, rec := range cborEdgeRecords() {
-		checkCBORFastRecord(t, rec)
+		checkCBORGenRecord(t, rec)
 	}
 }
 
-func TestCBORFastRandomValues(t *testing.T) {
+func TestCBORGenRandomValues(t *testing.T) {
 	r := rand.New(rand.NewPCG(20261126, 11))
 	for range 2000 {
 		for _, rec := range cborRandRecords(r) {
-			checkCBORFastRecord(t, rec)
+			checkCBORGenRecord(t, rec)
 		}
 	}
 }
 
-func TestCBORFastDecodeNonShortestIntegers(t *testing.T) {
+func TestCBORGenDecodeNonShortestIntegers(t *testing.T) {
 	// map(1) {0: 1} with the value written as a uint64 head.
 	data := []byte{0xa1, 0x00, 0x1b, 0, 0, 0, 0, 0, 0, 0, 0x01}
 	var rec assetBalanceRecord
@@ -196,7 +196,7 @@ func TestCBORFastDecodeNonShortestIntegers(t *testing.T) {
 	assert.Equal(t, slow, rec)
 }
 
-func TestCBORFastDecodeFallback(t *testing.T) {
+func TestCBORGenDecodeFallback(t *testing.T) {
 	valid, err := (&leasing{Amount: 5, OriginTransactionID: &crypto.Digest{1}}).marshalBinary()
 	require.NoError(t, err)
 	tests := []struct {
@@ -221,49 +221,73 @@ func TestCBORFastDecodeFallback(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			var fast leasing
-			assert.False(t, fast.decodeCBOR(tc.data))
-			assert.Equal(t, leasing{}, fast, "failed fast decoding must not change the record")
+			var gen leasing
+			assert.False(t, gen.decodeCBOR(tc.data))
+			assert.Equal(t, leasing{}, gen, "failed generated decoding must not change the record")
 			var rec, slow leasing
-			fastErr := rec.unmarshalBinary(tc.data)
+			genErr := rec.unmarshalBinary(tc.data)
 			slowErr := cbor.Unmarshal(tc.data, &slow)
 			if slowErr != nil {
-				assert.EqualError(t, fastErr, slowErr.Error())
+				assert.EqualError(t, genErr, slowErr.Error())
 			} else {
-				require.NoError(t, fastErr)
+				require.NoError(t, genErr)
 				assert.Equal(t, slow, rec)
 			}
 		})
 	}
 }
 
-func TestCBORFastDecodeKeepsAbsentFields(t *testing.T) {
+func TestCBORGenDecodeKeepsAbsentFields(t *testing.T) {
 	digest := crypto.Digest{7}
 	prev := leasing{Amount: 1, CancelHeight: 10, OriginTransactionID: &digest}
 	data, err := (&leasing{Amount: 2, OriginTransactionID: &crypto.Digest{9}}).marshalBinary()
 	require.NoError(t, err)
 
-	fast := prev
-	require.NoError(t, fast.unmarshalBinary(data))
+	gen := prev
+	require.NoError(t, gen.unmarshalBinary(data))
 	slow := leasing{Amount: 1, CancelHeight: 10, OriginTransactionID: &crypto.Digest{7}}
 	require.NoError(t, cbor.Unmarshal(data, &slow))
-	assert.Equal(t, slow, fast)
-	assert.Equal(t, uint64(10), fast.CancelHeight)
-	assert.Same(t, &digest, fast.OriginTransactionID, "existing digest pointer is reused as by cbor.Unmarshal")
+	assert.Equal(t, slow, gen)
+	assert.Equal(t, uint64(10), gen.CancelHeight)
+	assert.Same(t, &digest, gen.OriginTransactionID, "existing digest pointer is reused as by cbor.Unmarshal")
 	assert.Equal(t, crypto.Digest{9}, digest)
 }
 
-func cborFuzzTargets() []func() cborFastRecord {
-	return []func() cborFastRecord{
-		func() cborFastRecord { return &wavesBalanceRecord{} },
-		func() cborFastRecord { return &assetBalanceRecord{} },
-		func() cborFastRecord { return &assetConstInfo{} },
-		func() cborFastRecord { return &leasing{} },
-		func() cborFastRecord { return &scriptBasicInfoRecord{} },
+func cborFuzzTargets() []func() cborGenRecord {
+	return []func() cborGenRecord{
+		func() cborGenRecord { return &wavesBalanceRecord{} },
+		func() cborGenRecord { return &assetBalanceRecord{} },
+		func() cborGenRecord { return &assetConstInfo{} },
+		func() cborGenRecord { return &leasing{} },
+		func() cborGenRecord { return &scriptBasicInfoRecord{} },
 	}
 }
 
-func FuzzCBORFastDecode(f *testing.F) {
+// cborFuzzNonZeroTargets returns constructors of non-empty records, to check that the fields absent from the
+// data keep their values as with cbor.Unmarshal.
+func cborFuzzNonZeroTargets() []func() cborGenRecord {
+	return []func() cborGenRecord{
+		func() cborGenRecord {
+			return &wavesBalanceRecord{balanceProfile{Balance: 1, LeaseIn: -2, LeaseOut: 3, Deposit: 4}}
+		},
+		func() cborGenRecord { return &assetBalanceRecord{Balance: 5} },
+		func() cborGenRecord {
+			return &assetConstInfo{Tail: [proto.AssetIDTailSize]byte{6}, Issuer: crypto.PublicKey{7}, Decimals: 8,
+				IssueHeight: 9, IsNFT: true, IssueSequenceInBlock: 10}
+		},
+		func() cborGenRecord {
+			return &leasing{SenderPK: crypto.PublicKey{11}, RecipientAddr: proto.WavesAddress{12}, Amount: 13,
+				OriginHeight: 14, Status: 15, OriginTransactionID: &crypto.Digest{16}, CancelHeight: 17,
+				CancelTransactionID: &crypto.Digest{18}}
+		},
+		func() cborGenRecord {
+			return &scriptBasicInfoRecord{PK: crypto.PublicKey{19}, ScriptLen: 20, LibraryVersion: 21,
+				HasVerifier: true, IsDApp: true}
+		},
+	}
+}
+
+func FuzzCBORGenDecode(f *testing.F) {
 	r := rand.New(rand.NewPCG(1, 2))
 	for range 20 {
 		for _, rec := range cborRandRecords(r) {
@@ -279,21 +303,31 @@ func FuzzCBORFastDecode(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		for _, newRec := range cborFuzzTargets() {
-			fast, slow := newRec(), newRec()
-			err := fast.unmarshalBinary(data)
+			gen, slow := newRec(), newRec()
+			err := gen.unmarshalBinary(data)
 			slowErr := cbor.Unmarshal(data, slow)
 			if slowErr != nil {
 				require.EqualError(t, err, slowErr.Error())
 				continue
 			}
 			require.NoError(t, err)
-			require.Equal(t, slow, fast)
-			// Canonical bytes must round trip through the fast path.
-			canonical, mErr := fast.marshalBinary()
+			require.Equal(t, slow, gen)
+			// Canonical bytes must round trip through the generated decoder.
+			canonical, mErr := gen.marshalBinary()
 			require.NoError(t, mErr)
 			again := newRec()
 			require.True(t, again.decodeCBOR(canonical))
-			require.Equal(t, fast, again)
+			require.Equal(t, gen, again)
+		}
+		for _, newRec := range cborFuzzNonZeroTargets() {
+			gen, slow := newRec(), newRec()
+			err := gen.unmarshalBinary(data)
+			if slowErr := cbor.Unmarshal(data, slow); slowErr != nil {
+				require.EqualError(t, err, slowErr.Error())
+				continue
+			}
+			require.NoError(t, err)
+			require.Equal(t, slow, gen)
 		}
 	})
 }

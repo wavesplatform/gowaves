@@ -55,7 +55,7 @@ type assetConstInfo struct {
 }
 
 func (ai *assetConstInfo) marshalBinary() ([]byte, error) {
-	var buf [cborRecordBufSize]byte
+	var buf [assetConstInfoCBORMaxSize]byte
 	return cborClone(ai.appendCBOR(buf[:0])), nil
 }
 

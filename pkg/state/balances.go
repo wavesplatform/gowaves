@@ -108,7 +108,7 @@ type wavesBalanceRecord struct {
 }
 
 func (r *wavesBalanceRecord) marshalBinary() ([]byte, error) {
-	var buf [cborRecordBufSize]byte
+	var buf [balanceProfileCBORMaxSize]byte
 	return cborClone(r.appendCBOR(buf[:0])), nil
 }
 
@@ -124,7 +124,7 @@ type assetBalanceRecord struct {
 }
 
 func (r *assetBalanceRecord) marshalBinary() ([]byte, error) {
-	var buf [cborRecordBufSize]byte
+	var buf [assetBalanceRecordCBORMaxSize]byte
 	return cborClone(r.appendCBOR(buf[:0])), nil
 }
 

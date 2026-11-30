@@ -30,6 +30,12 @@ Import could be done as follows:
 
 Import may take a few hours, after which you can run the node as described in next section.
 
+The importer runs with the default settings of the Go garbage collector, which trade memory for speed.
+On a machine that is short of memory, limit the memory usage with the `GOMEMLIMIT` environment variable
+(for example, `GOMEMLIMIT=6GiB`), or make the garbage collector more aggressive with `GOGC` (for example, `GOGC=20`).
+The importer, like the node, also keeps a cache of state database blocks of 512 MiB. The importer can reduce it with
+the `-block-cache` option, which sets the size in MiB (for example, `-block-cache 128`), at the cost of a slower import.
+
 Please note that the Go Node has its own state storage structure that is incompatible with Scala Node.
 
 ### How to run the node

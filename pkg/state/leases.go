@@ -62,7 +62,7 @@ func (l *leasing) isActive() bool {
 }
 
 func (l *leasing) marshalBinary() ([]byte, error) {
-	var buf [cborRecordBufSize]byte
+	var buf [leasingCBORMaxSize]byte
 	return cborClone(l.appendCBOR(buf[:0])), nil
 }
 
