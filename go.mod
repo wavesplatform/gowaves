@@ -58,7 +58,7 @@ require (
 	golang.org/x/exp v0.0.0-20261128033645-f63ec7c7eed0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.50.0
-	golang.org/x/tools v0.53.0
+	golang.org/x/tools v0.53.1-0.20261126161324-9b1bd87ef490
 	google.golang.org/grpc v1.85.0
 	google.golang.org/protobuf v1.36.12
 )
