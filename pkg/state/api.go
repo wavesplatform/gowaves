@@ -275,6 +275,7 @@ func DefaultStorageParams() StorageParams {
 		WriteBuffer:              DefaultWriteBuffer,
 		CompactionTableSize:      DefaultCompactionTableSize,
 		CompactionTotalSize:      DefaultCompactionTotalSize,
+		BlockCacheCapacity:       DefaultBlockCacheCapacity,
 		OpenFilesCacheCapacity:   DefaultOpenFilesCacheCapacity,
 	}
 	return StorageParams{

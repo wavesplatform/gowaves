@@ -471,22 +471,6 @@ func decodeVariableSizeEntriesFrom(entries []historyEntry, data []byte, pos int)
 	}
 }
 
-func (hr *historyRecord) fixedSize() (bool, error) {
-	property, ok := entityProperties(hr.entityType)
-	if !ok {
-		return false, errors.Errorf("bad entity type %v", hr.entityType)
-	}
-	return property.fixedSize, nil
-}
-
-func (hr *historyRecord) countTotalSize() (int, error) {
-	fixedSize, err := hr.fixedSize()
-	if err != nil {
-		return 0, err
-	}
-	return 1 + entriesSize(hr.entries, fixedSize), nil
-}
-
 // entriesSize returns the encoded size of the entries without the entity type byte.
 func entriesSize(entries []historyEntry, fixedSize bool) int {
 	size := 0
