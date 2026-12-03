@@ -9,6 +9,7 @@ const (
 	defaultKeepAliveInterval      = 1 * time.Minute
 	defaultConnectionWriteTimeout = 15 * time.Second
 	defaultSendQueueSize          = 1
+	defaultHandshakeTimeout       = 30 * time.Second
 )
 
 // Config allows to set some parameters of the [Conn] or it's underlying connection.
@@ -20,10 +21,12 @@ type Config struct {
 	keepAliveInterval      time.Duration
 	connectionWriteTimeout time.Duration
 	sendQueueSize          int
+	handshakeTimeout       time.Duration
 	attributes             []any
 }
 
-// NewConfig creates a new Config and sets default keepAliveInterval, connectionWriteTimeout and sendQueueSize.
+// NewConfig creates a new Config and sets default keepAliveInterval, connectionWriteTimeout, sendQueueSize
+// and handshakeTimeout.
 // KeepAlive is enabled by default.
 // Protocol and Handler should be set explicitly.
 func NewConfig() *Config {
@@ -32,6 +35,7 @@ func NewConfig() *Config {
 		keepAliveInterval:      defaultKeepAliveInterval,
 		connectionWriteTimeout: defaultConnectionWriteTimeout,
 		sendQueueSize:          defaultSendQueueSize,
+		handshakeTimeout:       defaultHandshakeTimeout,
 		attributes:             nil,
 	}
 }
@@ -60,6 +64,14 @@ func (c *Config) WithSlogHandler(handler slog.Handler) *Config {
 // could be written partially on such timeout, so the session is closed with [ErrConnectionWriteTimeout].
 func (c *Config) WithWriteTimeout(timeout time.Duration) *Config {
 	c.connectionWriteTimeout = timeout
+	return c
+}
+
+// WithHandshakeTimeout sets the time given to the other side to send its handshake, counted from the creation of
+// the session. If the handshake is not received in time, the session is closed and [Handler.OnFailure] is called
+// with [ErrHandshakeTimeout]. Zero disables the timeout, negative values are invalid. The default is 30 seconds.
+func (c *Config) WithHandshakeTimeout(timeout time.Duration) *Config {
+	c.handshakeTimeout = timeout
 	return c
 }
 

@@ -74,6 +74,10 @@ var (
 	ErrInvalidConfigurationSendQueueSize = newError(ErrInvalidConfiguration,
 		"invalid configuration: invalid send queue size value")
 
+	// ErrInvalidConfigurationHandshakeTimeout is used when the configuration has a negative handshake timeout.
+	ErrInvalidConfigurationHandshakeTimeout = newError(ErrInvalidConfiguration,
+		"invalid configuration: invalid handshake timeout value")
+
 	// ErrEmptyTimerPool is raised on creation of Session with a nil pool.
 	ErrEmptyTimerPool = newError(ErrInvalidConfiguration, "empty timer pool")
 
@@ -91,6 +95,9 @@ var (
 
 	// ErrConnectionWriteTimeout indicates that we hit the timeout writing to the underlying stream connection.
 	ErrConnectionWriteTimeout = newError(ErrTimeout, "connection write timeout")
+
+	// ErrHandshakeTimeout indicates that the handshake was not received from the other side in time.
+	ErrHandshakeTimeout = newError(ErrTimeout, "handshake timeout")
 
 	// ErrKeepAliveTimeout indicates that we failed to send keep-alive message and abandon a keep-alive loop.
 	ErrKeepAliveTimeout = newError(ErrTimeout, "keep-alive loop timeout")

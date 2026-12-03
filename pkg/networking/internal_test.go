@@ -97,12 +97,15 @@ func TestErrorCategories(t *testing.T) {
 			"invalid configuration: invalid write timeout value"},
 		{ErrInvalidConfigurationSendQueueSize, ErrInvalidConfiguration,
 			"invalid configuration: invalid send queue size value"},
+		{ErrInvalidConfigurationHandshakeTimeout, ErrInvalidConfiguration,
+			"invalid configuration: invalid handshake timeout value"},
 		{ErrEmptyTimerPool, ErrInvalidConfiguration, "empty timer pool"},
 		{ErrUnacceptableHandshake, ErrProtocol, "handshake is not accepted"},
 		{ErrKeepAliveProtocolFailure, ErrProtocol, "protocol failed to provide a keep-alive message"},
 		{ErrSessionShutdown, ErrClosed, "session shutdown"},
 		{ErrConnectionClosedOnRead, ErrClosed, "connection closed on read"},
 		{ErrConnectionWriteTimeout, ErrTimeout, "connection write timeout"},
+		{ErrHandshakeTimeout, ErrTimeout, "handshake timeout"},
 		{ErrKeepAliveTimeout, ErrTimeout, "keep-alive loop timeout"},
 	} {
 		t.Run(test.msg, func(t *testing.T) {

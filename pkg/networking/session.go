@@ -24,6 +24,15 @@ type writeDeadliner interface {
 	SetWriteDeadline(t time.Time) error
 }
 
+// States of the incoming handshake. The state leaves handshakePending only once, so the handshake accepted for
+// processing, the expired timeout and the closing of the session exclude each other.
+const (
+	handshakePending  int32 = iota // Handshake is not received yet.
+	handshakeReceived              // Handshake was read from the connection in time.
+	handshakeTimedOut              // Handshake timeout expired before the handshake was received.
+	handshakeAborted               // Session was closed before the handshake was received.
+)
+
 // Session is used to wrap a reliable ordered connection.
 type Session struct {
 	g      *execution.TaskGroup
@@ -46,6 +55,9 @@ type Session struct {
 
 	sendLock sync.Mutex       // Guards the sendCh.
 	sendCh   chan *sendPacket // sendCh is used to send data to the connection.
+
+	handshakeState atomic.Int32 // State of the incoming handshake, see handshakePending and others.
+	handshakeTimer *time.Timer  // Closes the session if the handshake is not received in time, nil if disabled.
 
 	receiving   atomic.Bool // Indicates that receiveLoop already running.
 	established atomic.Bool // Indicates that incoming Handshake was successfully accepted.
@@ -72,6 +84,9 @@ func newSession(ctx context.Context, config *Config, conn io.ReadWriteCloser, tp
 	}
 	if config.sendQueueSize < 0 {
 		return nil, ErrInvalidConfigurationSendQueueSize
+	}
+	if config.handshakeTimeout < 0 {
+		return nil, ErrInvalidConfigurationHandshakeTimeout
 	}
 	if tp == nil {
 		return nil, ErrEmptyTimerPool
@@ -102,6 +117,10 @@ func newSession(ctx context.Context, config *Config, conn io.ReadWriteCloser, tp
 	}
 	attrs := append(sa[:], config.attributes...)
 	s.logger = slog.New(slogHandler).With(attrs...)
+
+	if config.handshakeTimeout > 0 {
+		s.handshakeTimer = time.AfterFunc(config.handshakeTimeout, s.onHandshakeTimeout)
+	}
 
 	s.g.Run(s.receiveLoop)
 	s.g.Run(s.sendLoop)
@@ -143,6 +162,11 @@ func (s *Session) RemoteAddrPort() netip.AddrPort {
 // drain is used to close underlying connection and stop the session loops.
 func (s *Session) drain() {
 	if s.draining.CompareAndSwap(false, true) {
+		// Session is closing, the handshake timeout is not relevant anymore.
+		s.handshakeState.CompareAndSwap(handshakePending, handshakeAborted)
+		if s.handshakeTimer != nil {
+			s.handshakeTimer.Stop()
+		}
 		s.logger.Debug("Closing underlying connection")
 		// The connection is closed without waiting for the write in progress, otherwise the write blocked by
 		// the peer that stopped reading would block the closing forever. Closing interrupts such write.
@@ -155,6 +179,15 @@ func (s *Session) drain() {
 		}
 		s.logger.Debug("Stopping session loops")
 		s.cancel() // Cancel the underlying context to interrupt the loops.
+	}
+}
+
+// onHandshakeTimeout is called by the handshake timer. It closes the connection to interrupt the blocked read of
+// the handshake, so it works with connections that do not support deadlines.
+func (s *Session) onHandshakeTimeout() {
+	if s.handshakeState.CompareAndSwap(handshakePending, handshakeTimedOut) {
+		s.logger.Debug("Handshake timeout expired", slog.Duration("timeout", s.config.handshakeTimeout))
+		s.drain()
 	}
 }
 
@@ -345,6 +378,11 @@ func (s *Session) readHandshake() error {
 	hs := s.config.protocol.EmptyHandshake()
 	_, err := hs.ReadFrom(s.bufRead)
 	if err != nil {
+		if s.handshakeState.Load() == handshakeTimedOut {
+			// The read was interrupted by the handshake timer, the read error is only a consequence.
+			s.logger.Error("Handshake was not received in time")
+			return ErrHandshakeTimeout
+		}
 		if errors.Is(err, io.EOF) {
 			return ErrConnectionClosedOnRead
 		}
@@ -353,6 +391,17 @@ func (s *Session) readHandshake() error {
 		}
 		s.logger.Error("Failed to read handshake from connection", logging.Error(err))
 		return err
+	}
+	if !s.handshakeState.CompareAndSwap(handshakePending, handshakeReceived) {
+		// The handshake arrived at the same moment the timeout expired or the session was closed.
+		if s.handshakeState.Load() == handshakeTimedOut {
+			s.logger.Error("Handshake was not received in time")
+			return ErrHandshakeTimeout
+		}
+		return ErrConnectionClosedOnRead
+	}
+	if s.handshakeTimer != nil {
+		s.handshakeTimer.Stop()
 	}
 	s.logger.Debug("Handshake successfully read")
 

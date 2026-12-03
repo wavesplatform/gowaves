@@ -55,6 +55,9 @@ func TestNewSessionConfigValidation(t *testing.T) {
 			networking.ErrInvalidConfigurationNoWriteTimeout},
 		{"negative write timeout", networking.NewConfig().WithProtocol(p).WithHandler(h).WithWriteTimeout(-1),
 			networking.ErrInvalidConfigurationNoWriteTimeout},
+		{"negative handshake timeout",
+			networking.NewConfig().WithProtocol(p).WithHandler(h).WithHandshakeTimeout(-time.Second),
+			networking.ErrInvalidConfigurationHandshakeTimeout},
 		{"negative send queue size", networking.NewConfig().WithProtocol(p).WithHandler(h).WithSendQueueSize(-1),
 			networking.ErrInvalidConfigurationSendQueueSize},
 	} {
@@ -160,6 +163,137 @@ func TestUnacceptableHandshake(t *testing.T) {
 
 	require.ErrorIs(t, s.Close(), networking.ErrUnacceptableHandshake)
 	h.expectNoMore(t)
+}
+
+func TestHandshakeTimeout(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	const timeout = 50 * time.Millisecond
+
+	for _, test := range []struct {
+		name string
+		sent string // Part of the handshake sent by the peer before it goes silent.
+	}{
+		{"silent peer", ""},
+		{"incomplete handshake", "hel"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newRecordingHandler()
+			local, peer := net.Pipe()
+			start := time.Now() // The timeout is counted from the creation of the session.
+			s, err := networking.NewNetwork().NewSession(t.Context(), local,
+				stubConfig(t, &stubProtocol{}, h).WithHandshakeTimeout(timeout))
+			require.NoError(t, err)
+			defer func() { _ = peer.Close() }()
+
+			if test.sent != "" {
+				writeAll(t, peer, []byte(test.sent))
+			}
+			ev := h.expect(t, evFailure)
+			assert.GreaterOrEqual(t, time.Since(start), timeout)
+			require.ErrorIs(t, ev.err, networking.ErrHandshakeTimeout)
+			require.ErrorIs(t, ev.err, networking.ErrTimeout)
+
+			expectEOF(t, peer) // Session closes the connection by itself.
+			_, err = s.Write(encodeMessage("late"))
+			require.ErrorIs(t, err, networking.ErrSessionShutdown)
+			require.ErrorIs(t, s.Close(), networking.ErrHandshakeTimeout)
+			h.expectNoMore(t)
+		})
+	}
+
+	t.Run("connection without deadlines", func(t *testing.T) {
+		h := newRecordingHandler()
+		local, peer := testConnPipe()
+		s, err := networking.NewNetwork().NewSession(t.Context(), local,
+			stubConfig(t, &stubProtocol{}, h).WithHandshakeTimeout(timeout))
+		require.NoError(t, err)
+		defer func() { _ = peer.Close() }()
+
+		ev := h.expect(t, evFailure)
+		require.ErrorIs(t, ev.err, networking.ErrHandshakeTimeout)
+		require.ErrorIs(t, s.Close(), networking.ErrHandshakeTimeout)
+		h.expectNoMore(t)
+	})
+
+	t.Run("handshake in time", func(t *testing.T) {
+		h := newRecordingHandler()
+		local, peer := net.Pipe()
+		s, err := networking.NewNetwork().NewSession(t.Context(), local,
+			stubConfig(t, &stubProtocol{}, h).WithHandshakeTimeout(timeout))
+		require.NoError(t, err)
+		defer closeBoth(t, s, peer)
+
+		writeAll(t, peer, []byte("hello"))
+		h.expect(t, evHandshake)
+
+		// The timeout does not limit the session after the handshake.
+		time.Sleep(3 * timeout)
+		writeAll(t, peer, encodeMessage("alive"))
+		ev := h.expect(t, evReceive)
+		assert.Equal(t, encodeMessage("alive"), ev.data)
+	})
+
+	t.Run("unacceptable handshake in time", func(t *testing.T) {
+		p := &stubProtocol{acceptHandshake: func(networking.Handshake) bool { return false }}
+		h := newRecordingHandler()
+		local, peer := net.Pipe()
+		s, err := networking.NewNetwork().NewSession(t.Context(), local,
+			stubConfig(t, p, h).WithHandshakeTimeout(timeout))
+		require.NoError(t, err)
+		defer func() { _ = peer.Close() }()
+
+		writeAll(t, peer, []byte("wrong"))
+		h.expect(t, evHandshakeFailed)
+		ev := h.expect(t, evFailure)
+		require.ErrorIs(t, ev.err, networking.ErrUnacceptableHandshake)
+
+		time.Sleep(3 * timeout) // The timeout is not reported for already failed session.
+		require.ErrorIs(t, s.Close(), networking.ErrUnacceptableHandshake)
+		h.expectNoMore(t)
+	})
+
+	t.Run("disabled", func(t *testing.T) {
+		h := newRecordingHandler()
+		local, peer := net.Pipe()
+		s, err := networking.NewNetwork().NewSession(t.Context(), local,
+			stubConfig(t, &stubProtocol{}, h).WithHandshakeTimeout(0))
+		require.NoError(t, err)
+		defer closeBoth(t, s, peer)
+
+		time.Sleep(3 * timeout)
+		writeAll(t, peer, []byte("hello"))
+		h.expect(t, evHandshake)
+	})
+
+	t.Run("closed before timeout", func(t *testing.T) {
+		h := newRecordingHandler()
+		local, peer := net.Pipe()
+		s, err := networking.NewNetwork().NewSession(t.Context(), local,
+			stubConfig(t, &stubProtocol{}, h).WithHandshakeTimeout(timeout))
+		require.NoError(t, err)
+		defer func() { _ = peer.Close() }()
+
+		require.NoError(t, s.Close())
+		h.expect(t, evClose)
+		time.Sleep(3 * timeout) // The timer is stopped and reports nothing.
+		require.NoError(t, s.Close())
+		h.expectNoMore(t)
+	})
+
+	t.Run("closed by peer before timeout", func(t *testing.T) {
+		h := newRecordingHandler()
+		local, peer := net.Pipe()
+		s, err := networking.NewNetwork().NewSession(t.Context(), local,
+			stubConfig(t, &stubProtocol{}, h).WithHandshakeTimeout(timeout))
+		require.NoError(t, err)
+
+		require.NoError(t, peer.Close())
+		h.expect(t, evClose)
+		time.Sleep(3 * timeout)
+		require.NoError(t, s.Close())
+		h.expectNoMore(t)
+	})
 }
 
 func TestRemoteClose(t *testing.T) {
