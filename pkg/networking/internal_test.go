@@ -1,0 +1,144 @@
+package networking
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type stringAddr string
+
+func (stringAddr) Network() string  { return "test" }
+func (a stringAddr) String() string { return string(a) }
+
+func TestAddressPortFromAddr(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		addr     net.Addr
+		expected netip.AddrPort
+	}{
+		{"nil", nil, netip.AddrPort{}},
+		{"TCP v4", &net.TCPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 6868}, netip.MustParseAddrPort("10.0.0.1:6868")},
+		{"TCP v6", &net.TCPAddr{IP: net.ParseIP("2001:db8::1"), Port: 6868},
+			netip.MustParseAddrPort("[2001:db8::1]:6868")},
+		{"TCP v6 with zone", &net.TCPAddr{IP: net.ParseIP("fe80::1"), Port: 1, Zone: "eth0"},
+			netip.MustParseAddrPort("[fe80::1%eth0]:1")},
+		{"string address", stringAddr("127.0.0.1:80"), netip.MustParseAddrPort("127.0.0.1:80")},
+		{"no port", stringAddr("127.0.0.1"), netip.AddrPort{}},
+		{"host name", stringAddr("localhost:80"), netip.AddrPort{}},
+		{"pipe", stringAddr("pipe"), netip.AddrPort{}},
+		{"empty", stringAddr(""), netip.AddrPort{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.expected, addressPortFromAddr(test.addr))
+		})
+	}
+}
+
+func TestNewSessionWithoutTimerPool(t *testing.T) {
+	local, remote := net.Pipe()
+	defer func() { _ = local.Close(); _ = remote.Close() }()
+	conf := NewConfig().WithProtocol(NewMockProtocol(t)).WithHandler(NewMockHandler(t))
+	s, err := newSession(t.Context(), conf, local, nil)
+	require.ErrorIs(t, err, ErrEmptyTimerPool)
+	assert.Nil(t, s)
+}
+
+func TestTimerPoolReturnsCleanTimers(t *testing.T) {
+	tp := newTimerPool()
+
+	// Fresh timer is stopped and never fires on its own.
+	timer := tp.Get()
+	select {
+	case <-timer.C:
+		require.Fail(t, "fresh timer fired")
+	case <-time.After(10 * time.Millisecond):
+	}
+
+	// Timer fired but not drained before Put must not deliver the stale tick to the next user.
+	timer.Reset(time.Millisecond)
+	time.Sleep(10 * time.Millisecond)
+	tp.Put(timer)
+
+	for range 10 { // sync.Pool gives no guarantees on which item is returned, so check several of them.
+		reused := tp.Get()
+		reused.Reset(time.Hour)
+		select {
+		case <-reused.C:
+			require.Fail(t, "stale tick received from pooled timer")
+		default:
+		}
+		defer tp.Put(reused)
+	}
+}
+
+func TestErrorCategories(t *testing.T) {
+	categories := []*Error{ErrInvalidConfiguration, ErrTimeout, ErrClosed, ErrProtocol}
+	for _, test := range []struct {
+		err      *Error
+		category *Error
+		msg      string
+	}{
+		{ErrInvalidConfigurationNoProtocol, ErrInvalidConfiguration, "invalid configuration: empty protocol"},
+		{ErrInvalidConfigurationNoHandler, ErrInvalidConfiguration, "invalid configuration: empty handler"},
+		{ErrInvalidConfigurationNoKeepAliveInterval, ErrInvalidConfiguration,
+			"invalid configuration: invalid keep-alive interval value"},
+		{ErrInvalidConfigurationNoWriteTimeout, ErrInvalidConfiguration,
+			"invalid configuration: invalid write timeout value"},
+		{ErrInvalidConfigurationSendQueueSize, ErrInvalidConfiguration,
+			"invalid configuration: invalid send queue size value"},
+		{ErrEmptyTimerPool, ErrInvalidConfiguration, "empty timer pool"},
+		{ErrUnacceptableHandshake, ErrProtocol, "handshake is not accepted"},
+		{ErrKeepAliveProtocolFailure, ErrProtocol, "protocol failed to provide a keep-alive message"},
+		{ErrSessionShutdown, ErrClosed, "session shutdown"},
+		{ErrConnectionClosedOnRead, ErrClosed, "connection closed on read"},
+		{ErrConnectionWriteTimeout, ErrTimeout, "connection write timeout"},
+		{ErrKeepAliveTimeout, ErrTimeout, "keep-alive loop timeout"},
+	} {
+		t.Run(test.msg, func(t *testing.T) {
+			assert.Equal(t, test.msg, test.err.Error())
+			assert.Same(t, test.category, test.err.Category())
+			for _, c := range categories {
+				assert.Equal(t, c == test.category, errors.Is(test.err, c), "category %q", c)
+			}
+			// Both the error and its category are found in joined and wrapped errors.
+			wrapped := fmt.Errorf("wrapped: %w", errors.Join(io.ErrClosedPipe, test.err))
+			require.ErrorIs(t, wrapped, test.err)
+			require.ErrorIs(t, wrapped, test.category)
+			require.ErrorIs(t, wrapped, io.ErrClosedPipe)
+			var nErr *Error
+			require.ErrorAs(t, wrapped, &nErr)
+			assert.Same(t, test.err, nErr)
+		})
+	}
+
+	t.Run("categories", func(t *testing.T) {
+		for i, c := range categories {
+			assert.Same(t, c, c.Category())
+			assert.NoError(t, c.Unwrap())
+			for j, other := range categories {
+				assert.Equal(t, i == j, errors.Is(c, other))
+			}
+		}
+		// Errors of the underlying connection do not belong to any category.
+		for _, c := range categories {
+			assert.NotErrorIs(t, io.ErrClosedPipe, c)
+		}
+	})
+}
+
+func TestSuppressContextCancellationError(t *testing.T) {
+	assert.NoError(t, suppressContextCancellationError(nil))
+	assert.NoError(t, suppressContextCancellationError(context.Canceled))
+	assert.NoError(t, suppressContextCancellationError(fmt.Errorf("wrapped: %w", context.Canceled)))
+	assert.ErrorIs(t, suppressContextCancellationError(context.DeadlineExceeded), context.DeadlineExceeded)
+	assert.ErrorIs(t, suppressContextCancellationError(net.ErrClosed), net.ErrClosed)
+}

@@ -1,0 +1,881 @@
+package networking_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/neilotoole/slogt"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
+
+	"github.com/wavesplatform/gowaves/pkg/networking"
+)
+
+const (
+	eventTimeout = 2 * time.Second
+
+	evReceive         = "receive"
+	evHandshake       = "handshake"
+	evHandshakeFailed = "handshake-failed"
+	evClose           = "close"
+	evFailure         = "failure"
+)
+
+func TestNewSessionConfigValidation(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	p := &stubProtocol{}
+	h := newRecordingHandler()
+	for _, test := range []struct {
+		name string
+		conf *networking.Config
+		err  error
+	}{
+		{"no protocol", networking.NewConfig().WithHandler(h),
+			networking.ErrInvalidConfigurationNoProtocol},
+		{"no handler", networking.NewConfig().WithProtocol(p),
+			networking.ErrInvalidConfigurationNoHandler},
+		{"zero keep-alive interval", networking.NewConfig().WithProtocol(p).WithHandler(h).WithKeepAliveInterval(0),
+			networking.ErrInvalidConfigurationNoKeepAliveInterval},
+		{"negative keep-alive interval",
+			networking.NewConfig().WithProtocol(p).WithHandler(h).WithKeepAliveInterval(-time.Second),
+			networking.ErrInvalidConfigurationNoKeepAliveInterval},
+		{"zero write timeout", networking.NewConfig().WithProtocol(p).WithHandler(h).WithWriteTimeout(0),
+			networking.ErrInvalidConfigurationNoWriteTimeout},
+		{"negative write timeout", networking.NewConfig().WithProtocol(p).WithHandler(h).WithWriteTimeout(-1),
+			networking.ErrInvalidConfigurationNoWriteTimeout},
+		{"negative send queue size", networking.NewConfig().WithProtocol(p).WithHandler(h).WithSendQueueSize(-1),
+			networking.ErrInvalidConfigurationSendQueueSize},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			local, remote := net.Pipe()
+			defer func() { _ = local.Close(); _ = remote.Close() }()
+			s, err := networking.NewNetwork().NewSession(t.Context(), local, test.conf)
+			require.ErrorIs(t, err, test.err)
+			require.ErrorIs(t, err, networking.ErrInvalidConfiguration)
+			assert.Nil(t, s)
+		})
+	}
+
+	t.Run("invalid keep-alive interval is ignored if keep-alive disabled", func(t *testing.T) {
+		local, remote := net.Pipe()
+		conf := networking.NewConfig().WithProtocol(p).WithHandler(h).WithKeepAliveInterval(0).WithKeepAliveDisabled()
+		s, err := networking.NewNetwork().NewSession(t.Context(), local, conf)
+		require.NoError(t, err)
+		require.NoError(t, remote.Close())
+		require.NoError(t, s.Close())
+	})
+}
+
+func TestSessionAddresses(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	t.Run("not addressable connection", func(t *testing.T) {
+		c1, c2 := testConnPipe()
+		defer func() { _ = c2.Close() }()
+		s, err := networking.NewNetwork().NewSession(t.Context(), c1,
+			stubConfig(t, &stubProtocol{}, newRecordingHandler()))
+		require.NoError(t, err)
+		defer func() { _ = s.Close() }()
+
+		assert.False(t, s.LocalAddrPort().IsValid())
+		assert.False(t, s.RemoteAddrPort().IsValid())
+		assert.Equal(t, "session", s.LocalAddr().Network())
+		assert.Equal(t, "session:local", s.LocalAddr().String())
+		assert.Equal(t, "session:remote", s.RemoteAddr().String())
+		assert.Equal(t, "Session{local=session:local,remote=session:remote}", s.String())
+	})
+
+	t.Run("addressable connection with unparsable address", func(t *testing.T) {
+		s, peer, _ := newPipeSession(t, &stubProtocol{}) // net.Pipe reports "pipe" as an address.
+		defer closeBoth(t, s, peer)
+
+		assert.False(t, s.LocalAddrPort().IsValid())
+		assert.False(t, s.RemoteAddrPort().IsValid())
+		assert.Equal(t, "session:local", s.LocalAddr().String())
+		assert.Equal(t, "session:remote", s.RemoteAddr().String())
+	})
+
+	t.Run("TCP connection", func(t *testing.T) {
+		var lc net.ListenConfig
+		l, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer func() { _ = l.Close() }()
+
+		accepted := make(chan net.Conn, 1)
+		go func() {
+			c, aErr := l.Accept()
+			if aErr != nil {
+				close(accepted)
+				return
+			}
+			accepted <- c
+		}()
+		var d net.Dialer
+		conn, err := d.DialContext(t.Context(), "tcp", l.Addr().String())
+		require.NoError(t, err)
+		peer, ok := <-accepted
+		require.True(t, ok)
+
+		s, err := networking.NewNetwork().NewSession(t.Context(), conn,
+			stubConfig(t, &stubProtocol{}, newRecordingHandler()))
+		require.NoError(t, err)
+		defer closeBoth(t, s, peer)
+
+		assert.Equal(t, conn.LocalAddr().String(), s.LocalAddr().String())
+		assert.Equal(t, conn.RemoteAddr().String(), s.RemoteAddr().String())
+		assert.Equal(t, conn.LocalAddr().String(), s.LocalAddrPort().String())
+		assert.Equal(t, peer.LocalAddr().String(), s.RemoteAddrPort().String())
+		assert.Equal(t, "tcp", s.RemoteAddr().Network())
+	})
+}
+
+func TestUnacceptableHandshake(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	p := &stubProtocol{acceptHandshake: func(networking.Handshake) bool { return false }}
+	s, peer, h := newPipeSession(t, p)
+	defer func() { _ = peer.Close() }()
+
+	writeAll(t, peer, []byte("wrong"))
+
+	ev := h.expect(t, evHandshakeFailed)
+	assert.Equal(t, &textHandshake{v: "wrong"}, ev.handshake)
+	ev = h.expect(t, evFailure)
+	require.ErrorIs(t, ev.err, networking.ErrUnacceptableHandshake)
+
+	// Session closes the connection by itself after the failed handshake.
+	expectEOF(t, peer)
+
+	require.ErrorIs(t, s.Close(), networking.ErrUnacceptableHandshake)
+	h.expectNoMore(t)
+}
+
+func TestRemoteClose(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	t.Run("before handshake", func(t *testing.T) {
+		s, peer, h := newPipeSession(t, &stubProtocol{})
+		require.NoError(t, peer.Close())
+		h.expect(t, evClose)
+		require.NoError(t, s.Close())
+		h.expectNoMore(t)
+	})
+
+	t.Run("in the middle of handshake", func(t *testing.T) {
+		s, peer, h := newPipeSession(t, &stubProtocol{})
+		writeAll(t, peer, []byte("hel"))
+		require.NoError(t, peer.Close())
+		// io.ErrUnexpectedEOF is not recognized as closed connection.
+		ev := h.expect(t, evFailure)
+		require.ErrorIs(t, ev.err, io.ErrUnexpectedEOF)
+		require.ErrorIs(t, s.Close(), io.ErrUnexpectedEOF)
+		h.expectNoMore(t)
+	})
+
+	t.Run("after handshake", func(t *testing.T) {
+		s, peer, h := newPipeSession(t, &stubProtocol{})
+		writeAll(t, peer, []byte("hello"))
+		h.expect(t, evHandshake)
+		require.NoError(t, peer.Close())
+		h.expect(t, evClose)
+		require.NoError(t, s.Close())
+		h.expectNoMore(t)
+	})
+
+	t.Run("after message", func(t *testing.T) {
+		s, peer, h := newPipeSession(t, &stubProtocol{})
+		writeAll(t, peer, []byte("hello"))
+		writeAll(t, peer, encodeMessage("message"))
+		require.NoError(t, peer.Close())
+		h.expect(t, evHandshake)
+		ev := h.expect(t, evReceive)
+		assert.Equal(t, encodeMessage("message"), ev.data)
+		h.expect(t, evClose)
+		require.NoError(t, s.Close())
+		h.expectNoMore(t)
+	})
+}
+
+func TestLocalCloseReportsOnClose(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	s, peer, h := newPipeSession(t, &stubProtocol{})
+	defer func() { _ = peer.Close() }()
+	writeAll(t, peer, []byte("hello"))
+	h.expect(t, evHandshake)
+
+	require.NoError(t, s.Close())
+	h.expect(t, evClose)
+	expectEOF(t, peer)
+	h.expectNoMore(t)
+}
+
+func TestReadFailure(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	errBoom := errors.New("boom")
+	h := newRecordingHandler()
+	conn := &failingConn{readErr: errBoom, closed: make(chan struct{})}
+	s, err := networking.NewNetwork().NewSession(t.Context(), conn, stubConfig(t, &stubProtocol{}, h))
+	require.NoError(t, err)
+
+	ev := h.expect(t, evFailure)
+	require.ErrorIs(t, ev.err, errBoom)
+	select {
+	case <-conn.closed: // Session closes the connection on failure without explicit Close call.
+	case <-time.After(eventTimeout):
+		require.Fail(t, "connection was not closed after read failure")
+	}
+	require.ErrorIs(t, s.Close(), errBoom)
+	h.expectNoMore(t)
+}
+
+func TestMessagesFraming(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	s, peer, h := newPipeSession(t, &stubProtocol{})
+	defer closeBoth(t, s, peer)
+
+	// Handshake and two messages are coalesced into single write.
+	var coalesced bytes.Buffer
+	coalesced.WriteString("hello")
+	coalesced.Write(encodeMessage("first"))
+	coalesced.Write(encodeMessage("second"))
+	writeAll(t, peer, coalesced.Bytes())
+
+	// The third message is delivered byte by byte.
+	for _, b := range encodeMessage("third") {
+		writeAll(t, peer, []byte{b})
+	}
+	// Message with empty payload.
+	writeAll(t, peer, encodeMessage(""))
+
+	ev := h.expect(t, evHandshake)
+	assert.Equal(t, &textHandshake{v: "hello"}, ev.handshake)
+	for _, expected := range []string{"first", "second", "third", ""} {
+		ev = h.expect(t, evReceive)
+		assert.Equal(t, encodeMessage(expected), ev.data)
+	}
+}
+
+func TestLargeMessageBetweenSmallOnes(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	const largeSize = 1 << 20
+	h := newRecordingHandler()
+	local, peer := net.Pipe()
+	conf := stubConfig(t, &stubProtocol{}, h).WithSlogHandler(slog.DiscardHandler) // Do not log megabytes.
+	s, err := networking.NewNetwork().NewSession(t.Context(), local, conf)
+	require.NoError(t, err)
+	defer closeBoth(t, s, peer)
+
+	large := string(bytes.Repeat([]byte{0xAB}, largeSize))
+	writeAll(t, peer, []byte("hello"))
+	h.expect(t, evHandshake)
+	// The first message defines the initial size of the receiving buffer, the next one has to grow it.
+	for _, msg := range []string{"small", large, "tiny", large} {
+		writeAll(t, peer, encodeMessage(msg))
+		ev := h.expect(t, evReceive)
+		require.Len(t, ev.data, 4+len(msg))
+		assert.True(t, bytes.Equal(encodeMessage(msg), ev.data))
+	}
+}
+
+func TestWriteBeforeHandshake(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	s, peer, _ := newPipeSession(t, &stubProtocol{})
+	defer closeBoth(t, s, peer)
+
+	// Session does not gate writes on the incoming handshake, it's up to the caller what to send first.
+	written := make(chan struct{})
+	go func() {
+		defer close(written)
+		n, err := s.Write([]byte("hello"))
+		assert.NoError(t, err)
+		assert.Equal(t, 5, n)
+	}()
+	buf := make([]byte, 5)
+	readFull(t, peer, buf)
+	assert.Equal(t, "hello", string(buf))
+	<-written // Wait for Write to return before closing the session.
+}
+
+func TestEmptyWrite(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	s, peer, _ := newPipeSession(t, &stubProtocol{})
+	defer closeBoth(t, s, peer)
+
+	n, err := s.Write(nil)
+	require.NoError(t, err)
+	assert.Equal(t, 0, n)
+	n, err = s.Write([]byte{})
+	require.NoError(t, err)
+	assert.Equal(t, 0, n)
+}
+
+func TestWriteAfterClose(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	s, peer, h := newPipeSession(t, &stubProtocol{})
+	defer func() { _ = peer.Close() }()
+	require.NoError(t, s.Close())
+	h.expect(t, evClose)
+
+	n, err := s.Write(encodeMessage("late"))
+	require.ErrorIs(t, err, networking.ErrSessionShutdown)
+	assert.Equal(t, 0, n)
+}
+
+func TestConcurrentWrites(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	const (
+		writers  = 16
+		messages = 50
+	)
+	h := newRecordingHandler()
+	local, peer := net.Pipe()
+	conf := stubConfig(t, &stubProtocol{}, h).WithWriteTimeout(10 * time.Second).
+		WithSlogHandler(slog.DiscardHandler)
+	s, err := networking.NewNetwork().NewSession(t.Context(), local, conf)
+	require.NoError(t, err)
+	defer closeBoth(t, s, peer)
+
+	var wg sync.WaitGroup
+	for w := range writers {
+		wg.Go(func() {
+			for m := range messages {
+				// Every writer sends messages of different lengths filled with its own ID.
+				msg := encodeMessage(string(bytes.Repeat([]byte{byte(w)}, 1+m*7)))
+				n, wErr := s.Write(msg)
+				if !assert.NoError(t, wErr) || !assert.Equal(t, len(msg), n) {
+					return
+				}
+			}
+		})
+	}
+
+	counts := make([]int, writers)
+	for range writers * messages {
+		payload := readFrame(t, peer)
+		require.NotEmpty(t, payload)
+		id := payload[0]
+		require.Less(t, int(id), writers)
+		// Messages of different writers must not interleave.
+		require.Equal(t, bytes.Repeat([]byte{id}, len(payload)), payload)
+		// Messages of the single writer must keep their order.
+		require.Len(t, payload, 1+counts[id]*7)
+		counts[id]++
+	}
+	wg.Wait()
+	for w, c := range counts {
+		assert.Equal(t, messages, c, "writer %d", w)
+	}
+}
+
+func TestSendQueueSize(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	const (
+		writers  = 8
+		messages = 20
+	)
+	for _, size := range []int{0, 1, 4, 64} {
+		t.Run(fmt.Sprintf("size %d", size), func(t *testing.T) {
+			h := newRecordingHandler()
+			local, peer := net.Pipe()
+			conf := stubConfig(t, &stubProtocol{}, h).WithSendQueueSize(size).
+				WithWriteTimeout(10 * time.Second).WithSlogHandler(slog.DiscardHandler)
+			s, err := networking.NewNetwork().NewSession(t.Context(), local, conf)
+			require.NoError(t, err)
+			defer closeBoth(t, s, peer)
+
+			var wg sync.WaitGroup
+			for w := range writers {
+				wg.Go(func() {
+					for m := range messages {
+						_, wErr := s.Write(encodeMessage(fmt.Sprintf("%d:%d", w, m)))
+						if !assert.NoError(t, wErr) {
+							return
+						}
+					}
+				})
+			}
+			next := make([]int, writers) // Next expected message of every writer.
+			for range writers * messages {
+				var w, m int
+				_, sErr := fmt.Sscanf(string(readFrame(t, peer)), "%d:%d", &w, &m)
+				require.NoError(t, sErr)
+				require.Less(t, w, writers)
+				require.Equal(t, next[w], m, "writer %d", w)
+				next[w]++
+			}
+			wg.Wait()
+		})
+	}
+}
+
+// TestSendQueueDoesNotAcknowledgeUnsentMessages checks that Write does not report success for the message
+// that is still waiting in the queue.
+func TestSendQueueDoesNotAcknowledgeUnsentMessages(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	h := newRecordingHandler()
+	pipe, peer := net.Pipe()
+	local := struct{ io.ReadWriteCloser }{pipe} // Hide deadlines support to keep the session alive on timeout.
+	conf := stubConfig(t, &stubProtocol{}, h).WithSendQueueSize(8).WithWriteTimeout(50 * time.Millisecond)
+	s, err := networking.NewNetwork().NewSession(t.Context(), local, conf)
+	require.NoError(t, err)
+	defer func() { _ = peer.Close(); _ = s.Close() }()
+
+	// Peer does not read: the first message is stuck in the connection, the others are waiting in the queue.
+	for range 3 {
+		n, wErr := s.Write(encodeMessage("stuck"))
+		require.ErrorIs(t, wErr, networking.ErrConnectionWriteTimeout)
+		require.ErrorIs(t, wErr, networking.ErrTimeout)
+		assert.Equal(t, 0, n)
+	}
+}
+
+func TestKeepAlive(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	const interval = 20 * time.Millisecond
+	ping := encodeMessage("ping")
+	p := &stubProtocol{ping: func() ([]byte, error) { return ping, nil }}
+	h := newRecordingHandler()
+	local, peer := net.Pipe()
+	conf := keepAliveConfig(t, p, h, interval)
+	s, err := networking.NewNetwork().NewSession(t.Context(), local, conf)
+	require.NoError(t, err)
+
+	// No pings are expected before the handshake.
+	require.NoError(t, peer.SetReadDeadline(time.Now().Add(5*interval)))
+	_, err = peer.Read(make([]byte, 1))
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	require.NoError(t, peer.SetReadDeadline(time.Time{}))
+
+	writeAll(t, peer, []byte("hello"))
+	h.expect(t, evHandshake)
+
+	start := time.Now()
+	for range 3 {
+		assert.Equal(t, []byte("ping"), readFrame(t, peer))
+	}
+	assert.GreaterOrEqual(t, time.Since(start), 2*interval)
+
+	// Keep reading pings to let the session close gracefully.
+	drained := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, peer)
+		close(drained)
+	}()
+	require.NoError(t, s.Close())
+	<-drained
+	require.NoError(t, peer.Close())
+	h.expect(t, evClose)
+	h.expectNoMore(t)
+}
+
+func TestKeepAliveProtocolFailure(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	errPing := errors.New("no ping")
+	p := &stubProtocol{ping: func() ([]byte, error) { return nil, errPing }}
+	h := newRecordingHandler()
+	local, peer := net.Pipe()
+	conf := keepAliveConfig(t, p, h, 10*time.Millisecond)
+	s, err := networking.NewNetwork().NewSession(t.Context(), local, conf)
+	require.NoError(t, err)
+	defer func() { _ = peer.Close() }()
+
+	writeAll(t, peer, []byte("hello"))
+	h.expect(t, evHandshake)
+
+	// Session closes the connection by itself after the failure of the keep-alive loop.
+	expectEOF(t, peer)
+
+	err = s.Close()
+	require.ErrorIs(t, err, networking.ErrKeepAliveProtocolFailure)
+	require.ErrorIs(t, err, errPing)
+}
+
+func TestKeepAliveSendTimeout(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	p := &stubProtocol{ping: func() ([]byte, error) { return encodeMessage("ping"), nil }}
+	h := newRecordingHandler()
+	local, peer := net.Pipe()
+	conf := keepAliveConfig(t, p, h, 10*time.Millisecond).WithWriteTimeout(50 * time.Millisecond)
+	s, err := networking.NewNetwork().NewSession(t.Context(), local, conf)
+	require.NoError(t, err)
+
+	writeAll(t, peer, []byte("hello"))
+	h.expect(t, evHandshake)
+
+	// Peer does not read, so the ping is stuck in the connection.
+	// If the write deadline expires first, the session closes the connection and OnClose can be reported by
+	// the receive loop before the keep-alive loop reports the failure.
+	ev := h.expect(t, evFailure, evClose)
+	if ev.kind == evClose {
+		ev = h.expect(t, evFailure)
+	}
+	require.ErrorIs(t, ev.err, networking.ErrKeepAliveTimeout)
+	require.ErrorIs(t, ev.err, networking.ErrConnectionWriteTimeout)
+
+	// Session is closed with error while the peer is still silent. The error is the keep-alive timeout, the
+	// expired write deadline or the error of the stuck write interrupted by closing the connection, whichever
+	// is reported first.
+	err = s.Close()
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, networking.ErrKeepAliveTimeout) || errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, networking.ErrConnectionWriteTimeout), err)
+	require.NoError(t, peer.Close())
+}
+
+func TestParentContextCancelClosesConnection(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	h := newRecordingHandler()
+	local, peer := net.Pipe()
+	s, err := networking.NewNetwork().NewSession(ctx, local, stubConfig(t, &stubProtocol{}, h))
+	require.NoError(t, err)
+	defer func() { _ = peer.Close() }()
+
+	writeAll(t, peer, []byte("hello"))
+	h.expect(t, evHandshake)
+
+	cancel()
+	expectEOF(t, peer) // Connection is closed without explicit Close call.
+	h.expect(t, evClose)
+
+	_, err = s.Write(encodeMessage("late"))
+	require.ErrorIs(t, err, networking.ErrSessionShutdown)
+	require.NoError(t, s.Close())
+}
+
+// TestRejectedMessageIsDiscarded checks that the message rejected by Protocol.IsAcceptableMessage is skipped
+// and the following messages are delivered intact.
+func TestRejectedMessageIsDiscarded(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	p := &stubProtocol{acceptMessage: func(hdr networking.Header) bool { return hdr.PayloadLength() != 3 }}
+	s, peer, h := newPipeSession(t, p)
+	defer func() { _ = peer.Close(); _ = s.Close() }() // Release the session even if it went out of sync.
+
+	writeAll(t, peer, []byte("hello"))
+	h.expect(t, evHandshake)
+	go func() {
+		// Write in background because out of sync session may stop reading.
+		for _, msg := range []string{"good1", "bad", "good2", "bad", "bad", "good3"} {
+			if _, err := peer.Write(encodeMessage(msg)); err != nil {
+				return
+			}
+		}
+	}()
+	for _, expected := range []string{"good1", "good2", "good3"} {
+		ev := h.expect(t, evReceive)
+		assert.Equal(t, encodeMessage(expected), ev.data)
+	}
+}
+
+// TestTruncatedMessageIsNotDelivered checks that the message is not passed to the handler if the connection
+// was closed by the other side in the middle of the payload.
+func TestTruncatedMessageIsNotDelivered(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	s, peer, h := newPipeSession(t, &stubProtocol{})
+
+	writeAll(t, peer, []byte("hello"))
+	h.expect(t, evHandshake)
+	truncated := encodeMessage("0123456789")[:4+3] // Header declares 10 bytes of payload, only 3 are sent.
+	writeAll(t, peer, truncated)
+	require.NoError(t, peer.Close())
+
+	ev := h.expect(t, evFailure)
+	require.ErrorIs(t, ev.err, io.ErrUnexpectedEOF)
+	require.ErrorIs(t, s.Close(), io.ErrUnexpectedEOF)
+	h.expectNoMore(t)
+}
+
+// TestWriteDeadline checks that the session over the connection with deadlines support closes itself
+// if the other side stopped reading.
+func TestWriteDeadline(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	h := newRecordingHandler()
+	local, peer := net.Pipe()
+	conf := stubConfig(t, &stubProtocol{}, h).WithWriteTimeout(50 * time.Millisecond)
+	s, err := networking.NewNetwork().NewSession(t.Context(), local, conf)
+	require.NoError(t, err)
+	defer func() { _ = peer.Close() }()
+
+	// Peer does not read, the write is stuck in the connection until the deadline.
+	n, err := s.Write(encodeMessage("stuck"))
+	require.ErrorIs(t, err, networking.ErrConnectionWriteTimeout)
+	assert.Equal(t, 0, n)
+
+	// The message could be written partially, so the session is closed without explicit Close call.
+	// Peer starts reading only after that, otherwise the read could let the stuck write complete in the gap
+	// between the timeout of Write and the deadline of the connection.
+	h.expect(t, evClose)
+	expectEOF(t, peer)
+	_, err = s.Write(encodeMessage("late"))
+	require.ErrorIs(t, err, networking.ErrSessionShutdown)
+
+	err = s.Close()
+	require.ErrorIs(t, err, networking.ErrConnectionWriteTimeout)
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	h.expectNoMore(t)
+}
+
+// TestWriteDeadlineIsRefreshed checks that the deadline is set for every write, not once per session.
+func TestWriteDeadlineIsRefreshed(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	const timeout = 100 * time.Millisecond
+	h := newRecordingHandler()
+	local, peer := net.Pipe()
+	s, err := networking.NewNetwork().NewSession(t.Context(), local,
+		stubConfig(t, &stubProtocol{}, h).WithWriteTimeout(timeout))
+	require.NoError(t, err)
+	defer closeBoth(t, s, peer)
+
+	// Writes are spread over the period longer than the timeout.
+	for range 5 {
+		written := make(chan struct{})
+		go func() {
+			defer close(written)
+			_, wErr := s.Write(encodeMessage("tick"))
+			assert.NoError(t, wErr)
+		}()
+		assert.Equal(t, []byte("tick"), readFrame(t, peer))
+		<-written
+		time.Sleep(timeout / 2)
+	}
+}
+
+// TestCloseWithStuckWrite checks that Close does not hang if the other side stopped reading and
+// the connection does not support deadlines.
+func TestCloseWithStuckWrite(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	h := newRecordingHandler()
+	pipe, peer := net.Pipe()
+	local := struct{ io.ReadWriteCloser }{pipe} // Hide deadlines support.
+	conf := stubConfig(t, &stubProtocol{}, h).WithWriteTimeout(50 * time.Millisecond)
+	s, err := networking.NewNetwork().NewSession(t.Context(), local, conf)
+	require.NoError(t, err)
+
+	// Peer does not read, the write is stuck in the connection.
+	_, err = s.Write(encodeMessage("stuck"))
+	require.ErrorIs(t, err, networking.ErrConnectionWriteTimeout)
+
+	closed := make(chan struct{})
+	go func() {
+		_ = s.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(eventTimeout):
+		assert.Fail(t, "Close hangs while write is blocked by the silent peer")
+	}
+	_ = peer.Close() // Release the stuck write in any case.
+	<-closed
+	// Timed out Write must not be reported as successful afterwards.
+	_, err = s.Write(encodeMessage("late"))
+	require.ErrorIs(t, err, networking.ErrSessionShutdown)
+}
+
+func stubConfig(t testing.TB, p networking.Protocol, h networking.Handler) *networking.Config {
+	return networking.NewConfig().
+		WithProtocol(p).
+		WithHandler(h).
+		WithSlogHandler(slogt.New(t).Handler()).
+		WithWriteTimeout(normalTestsTimeout).
+		WithKeepAliveDisabled()
+}
+
+func keepAliveConfig(
+	t testing.TB, p networking.Protocol, h networking.Handler, interval time.Duration,
+) *networking.Config {
+	return networking.NewConfig().
+		WithProtocol(p).
+		WithHandler(h).
+		WithSlogHandler(slogt.New(t).Handler()).
+		WithWriteTimeout(normalTestsTimeout).
+		WithKeepAliveInterval(interval)
+}
+
+// newPipeSession creates a session on one side of net.Pipe and returns the other side as raw connection.
+func newPipeSession(t *testing.T, p networking.Protocol) (*networking.Session, net.Conn, *recordingHandler) {
+	t.Helper()
+	h := newRecordingHandler()
+	local, peer := net.Pipe()
+	s, err := networking.NewNetwork().NewSession(t.Context(), local, stubConfig(t, p, h))
+	require.NoError(t, err)
+	return s, peer, h
+}
+
+// closeBoth closes the raw peer side first to release possible blocked writes of the session.
+func closeBoth(t *testing.T, s *networking.Session, peer io.Closer) {
+	t.Helper()
+	assert.NoError(t, peer.Close())
+	if err := s.Close(); err != nil {
+		// Write interrupted by the close of the other side is the only acceptable error here.
+		assert.ErrorIs(t, err, io.ErrClosedPipe)
+	}
+}
+
+func writeAll(t *testing.T, conn net.Conn, data []byte) {
+	t.Helper()
+	require.NoError(t, conn.SetWriteDeadline(time.Now().Add(eventTimeout)))
+	n, err := conn.Write(data)
+	require.NoError(t, err)
+	require.Equal(t, len(data), n)
+}
+
+func readFull(t *testing.T, conn net.Conn, buf []byte) {
+	t.Helper()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(eventTimeout)))
+	_, err := io.ReadFull(conn, buf)
+	require.NoError(t, err)
+}
+
+// readFrame reads one length-prepended message and returns its payload.
+func readFrame(t *testing.T, conn net.Conn) []byte {
+	t.Helper()
+	hdr := make([]byte, 4)
+	readFull(t, conn, hdr)
+	payload := make([]byte, binary.BigEndian.Uint32(hdr))
+	readFull(t, conn, payload)
+	return payload
+}
+
+func expectEOF(t *testing.T, conn net.Conn) {
+	t.Helper()
+	// Setting deadline on net.Pipe fails if the other side is already closed, in this case Read does not block.
+	_ = conn.SetReadDeadline(time.Now().Add(eventTimeout))
+	_, err := conn.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF)
+}
+
+// stubProtocol is the text protocol with 5 bytes handshake and length-prepended messages.
+// By default, it accepts everything.
+type stubProtocol struct {
+	acceptHandshake func(networking.Handshake) bool
+	acceptMessage   func(networking.Header) bool
+	ping            func() ([]byte, error)
+}
+
+func (p *stubProtocol) EmptyHandshake() networking.Handshake { return &textHandshake{} }
+
+func (p *stubProtocol) EmptyHeader() networking.Header { return &textHeader{} }
+
+func (p *stubProtocol) Ping() ([]byte, error) {
+	if p.ping == nil {
+		return nil, errors.New("unexpected ping request")
+	}
+	return p.ping()
+}
+
+func (p *stubProtocol) IsAcceptableHandshake(_ *networking.Session, h networking.Handshake) bool {
+	return p.acceptHandshake == nil || p.acceptHandshake(h)
+}
+
+func (p *stubProtocol) IsAcceptableMessage(_ *networking.Session, h networking.Header) bool {
+	return p.acceptMessage == nil || p.acceptMessage(h)
+}
+
+type handlerEvent struct {
+	kind      string
+	data      []byte
+	handshake networking.Handshake
+	err       error
+}
+
+// recordingHandler records all handler invocations in order.
+type recordingHandler struct {
+	events chan handlerEvent
+}
+
+func newRecordingHandler() *recordingHandler {
+	return &recordingHandler{events: make(chan handlerEvent, 4096)}
+}
+
+func (h *recordingHandler) OnReceive(_ networking.EndpointWriter, r io.Reader) {
+	data, err := io.ReadAll(r) // The reader is valid only during the call, so make a copy.
+	h.events <- handlerEvent{kind: evReceive, data: data, err: err}
+}
+
+func (h *recordingHandler) OnHandshake(_ networking.EndpointWriter, hs networking.Handshake) {
+	h.events <- handlerEvent{kind: evHandshake, handshake: hs}
+}
+
+func (h *recordingHandler) OnHandshakeFailed(_ networking.EndpointWriter, hs networking.Handshake) {
+	h.events <- handlerEvent{kind: evHandshakeFailed, handshake: hs}
+}
+
+func (h *recordingHandler) OnClose(networking.EndpointWriter) {
+	h.events <- handlerEvent{kind: evClose}
+}
+
+func (h *recordingHandler) OnFailure(_ networking.EndpointWriter, err error) {
+	h.events <- handlerEvent{kind: evFailure, err: err}
+}
+
+// expect waits for the next event and checks that it is of one of the given kinds.
+func (h *recordingHandler) expect(t *testing.T, kinds ...string) handlerEvent {
+	t.Helper()
+	select {
+	case ev := <-h.events:
+		require.Contains(t, kinds, ev.kind, "unexpected event %+v", ev)
+		return ev
+	case <-time.After(eventTimeout):
+		require.Failf(t, "timeout", "no %q event received", kinds)
+		return handlerEvent{}
+	}
+}
+
+// expectNoMore checks that no unhandled events left. Call it after Session.Close only.
+func (h *recordingHandler) expectNoMore(t *testing.T) {
+	t.Helper()
+	select {
+	case ev := <-h.events:
+		assert.Failf(t, "unexpected event", "%+v", ev)
+	default:
+	}
+}
+
+// failingConn fails every read with the given error.
+type failingConn struct {
+	readErr error
+	once    sync.Once
+	closed  chan struct{}
+}
+
+func (c *failingConn) Read([]byte) (int, error) { return 0, c.readErr }
+
+func (c *failingConn) Write(b []byte) (int, error) { return len(b), nil }
+
+func (c *failingConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return nil
+}

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +19,11 @@ import (
 	"github.com/wavesplatform/gowaves/pkg/execution"
 	"github.com/wavesplatform/gowaves/pkg/logging"
 )
+
+// writeDeadliner is implemented by connections that support write deadlines, e.g. [net.Conn].
+type writeDeadliner interface {
+	SetWriteDeadline(t time.Time) error
+}
 
 // Session is used to wrap a reliable ordered connection.
 type Session struct {
@@ -29,10 +35,9 @@ type Session struct {
 	logger *slog.Logger
 	tp     *timerPool
 
-	connWriteLock sync.Mutex         // connLock is used to lock the connection for Write and Close.
-	conn          io.ReadWriteCloser // conn is the underlying connection.
-	connErr       error              // Stores the error encountered while closing the underlying connection, if any.
-	bufRead       *bufio.Reader      // buffered reader wrapped around the connection.
+	conn    io.ReadWriteCloser // conn is the underlying connection.
+	connErr error              // Stores the error encountered while closing the underlying connection, if any.
+	bufRead *bufio.Reader      // buffered reader wrapped around the connection.
 
 	localAddrPort  netip.AddrPort // Connection local address.
 	remoteAddrPort netip.AddrPort // Connection remote address.
@@ -66,6 +71,9 @@ func newSession(ctx context.Context, config *Config, conn io.ReadWriteCloser, tp
 	if config.connectionWriteTimeout <= 0 {
 		return nil, ErrInvalidConfigurationNoWriteTimeout
 	}
+	if config.sendQueueSize < 0 {
+		return nil, ErrInvalidConfigurationSendQueueSize
+	}
 	if tp == nil {
 		return nil, ErrEmptyTimerPool
 	}
@@ -81,7 +89,7 @@ func newSession(ctx context.Context, config *Config, conn io.ReadWriteCloser, tp
 		localAddrPort:  localAddressFromConnOrZero(conn),
 		remoteAddrPort: remoteAddressFromConnOrZero(conn),
 		bufRead:        bufio.NewReader(conn),
-		sendCh:         make(chan *sendPacket, 1), // TODO: Make the size of send channel configurable.
+		sendCh:         make(chan *sendPacket, config.sendQueueSize),
 	}
 
 	slogHandler := config.slogHandler
@@ -137,10 +145,10 @@ func (s *Session) RemoteAddrPort() netip.AddrPort {
 func (s *Session) drain() {
 	if s.draining.CompareAndSwap(false, true) {
 		s.logger.Debug("Closing underlying connection")
-		s.connWriteLock.Lock()
+		// The connection is closed without waiting for the write in progress, otherwise the write blocked by
+		// the peer that stopped reading would block the closing forever. Closing interrupts such write.
 		clErr := s.conn.Close() // Close the underlying connection.
 		s.connErr = clErr       // Store the connection close error to the session error.
-		s.connWriteLock.Unlock()
 		if clErr != nil {
 			s.logger.Warn("Failed to close underlying connection", logging.Error(clErr))
 		} else {
@@ -210,19 +218,31 @@ func (s *Session) waitForSend(data []byte) error {
 
 	select {
 	case err, ok := <-errCh:
-		if !ok { // Channel was closed by sendLoop (successful send).
-			s.logger.Debug("Data sent successfully")
-			return nil // No error, data was sent successfully.
-		}
-		s.logger.Debug("Error sending data", logging.Error(err))
-		return err
+		return s.sendResult(err, ok)
 	case <-s.ctx.Done():
+		// The session is shut down by sendLoop right after reporting the failed write, so the result
+		// of the send could be already available, prefer it to the less informative shutdown error.
+		select {
+		case err, ok := <-errCh:
+			return s.sendResult(err, ok)
+		default:
+		}
 		s.logger.Debug("Session shutdown while waiting send error")
 		return ErrSessionShutdown
 	case <-timer.C:
 		s.logger.Debug("Connection write timeout while waiting send error")
 		return ErrConnectionWriteTimeout
 	}
+}
+
+// sendResult converts the value received from the error channel of the packet into the result of sending.
+func (s *Session) sendResult(err error, ok bool) error {
+	if !ok { // Channel was closed by sendLoop (successful send).
+		s.logger.Debug("Data sent successfully")
+		return nil // No error, data was sent successfully.
+	}
+	s.logger.Debug("Error sending data", logging.Error(err))
+	return err
 }
 
 // sendLoop is a long-running goroutine that sends data to the connection.
@@ -271,16 +291,25 @@ func (s *Session) sendLoop() error {
 }
 
 func (s *Session) writeConnIfNotClosed(b []byte) (bool, error) {
-	s.connWriteLock.Lock()
-	defer s.connWriteLock.Unlock()
-
 	// Check if the session is closing or the context is done before writing to the connection
 	// (in case of parent context cancellation).
 	if s.closing.Load() || s.ctx.Err() != nil {
 		return false, nil
 	}
 
-	_, err := s.conn.Write(b) // TODO: We are locking here, because no timeout set on connection itself.
+	// Only sendLoop writes to the connection, so no locking is required here.
+	// If the connection supports deadlines, the write is limited by the connection write timeout. Otherwise,
+	// the blocked write is interrupted only by closing the connection.
+	if wd, ok := s.conn.(writeDeadliner); ok {
+		if err := wd.SetWriteDeadline(time.Now().Add(s.config.connectionWriteTimeout)); err != nil {
+			return false, fmt.Errorf("failed to set write deadline: %w", err)
+		}
+	}
+	_, err := s.conn.Write(b)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		// The message could be written partially, so the stream is broken and the session has to be closed.
+		return true, errors.Join(ErrConnectionWriteTimeout, err)
+	}
 	return true, err
 }
 
@@ -360,6 +389,7 @@ func (s *Session) readMessage(hdr Header) error {
 			s.logger.Error("Failed to discard message", logging.Error(err))
 			return err
 		}
+		return nil // The message is skipped, continue with the next one.
 	}
 	// Read the new data
 	if err := s.readMessagePayload(hdr, s.bufRead); err != nil {
@@ -392,6 +422,11 @@ func (s *Session) readMessagePayload(hdr Header, conn io.Reader) error {
 	if err != nil {
 		s.logger.Error("Failed to copy payload to receiving buffer", logging.Error(err))
 		return err
+	}
+	if n != int64(hdr.PayloadLength()) {
+		// LimitReader hides EOF, so the connection closed in the middle of the payload is detected by length.
+		s.logger.Error("Incomplete message payload", "expected", hdr.PayloadLength(), "actual", n)
+		return io.ErrUnexpectedEOF
 	}
 	s.logger.Debug("Message payload successfully read", "len", n)
 
