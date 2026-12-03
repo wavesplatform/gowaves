@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
+	"syscall"
 	"testing"
 	"time"
 
@@ -132,6 +134,44 @@ func TestErrorCategories(t *testing.T) {
 		for _, c := range categories {
 			assert.NotErrorIs(t, io.ErrClosedPipe, c)
 		}
+	})
+}
+
+func TestIsConnectionClosed(t *testing.T) {
+	opError := func(err error) error {
+		return &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", err)}
+	}
+	for _, test := range []struct {
+		name     string
+		err      error
+		expected bool
+	}{
+		{"EOF", io.EOF, true},
+		{"closed network connection", net.ErrClosed, true},
+		{"closed network connection in OpError", &net.OpError{Op: "read", Net: "tcp", Err: net.ErrClosed}, true},
+		{"closed pipe", io.ErrClosedPipe, true},
+		{"wrapped closed pipe", fmt.Errorf("failed to read header: %w", io.ErrClosedPipe), true},
+		{"joined closed pipe", errors.Join(errors.New("other"), io.ErrClosedPipe), true},
+		{"unexpected EOF", io.ErrUnexpectedEOF, false},
+		{"deadline", os.ErrDeadlineExceeded, false},
+		{"canceled", context.Canceled, false},
+		// The following errors were recognized by their messages before.
+		{"message with closed", errors.New("channel closed"), false},
+		{"message with reset by peer", errors.New("connection reset by peer"), false},
+		{"message with broken pipe", errors.New("broken pipe"), false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.expected, isConnectionClosed(test.err))
+		})
+	}
+	for _, errno := range connectionClosedErrnos {
+		t.Run(errno.Error(), func(t *testing.T) {
+			assert.True(t, isConnectionClosed(errno))
+			assert.True(t, isConnectionClosed(opError(errno)))
+		})
+	}
+	t.Run("other errno", func(t *testing.T) {
+		assert.False(t, isConnectionClosed(opError(syscall.EINVAL)))
 	})
 }
 

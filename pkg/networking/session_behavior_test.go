@@ -225,21 +225,62 @@ func TestLocalCloseReportsOnClose(t *testing.T) {
 func TestReadFailure(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	errBoom := errors.New("boom")
-	h := newRecordingHandler()
-	conn := &failingConn{readErr: errBoom, closed: make(chan struct{})}
-	s, err := networking.NewNetwork().NewSession(t.Context(), conn, stubConfig(t, &stubProtocol{}, h))
-	require.NoError(t, err)
+	for _, readErr := range []error{
+		errors.New("boom"),
+		// Errors are not classified by their messages.
+		errors.New("handshake field is not closed"),
+		errors.New("reset by peer"),
+		errors.New("broken pipe"),
+	} {
+		t.Run(readErr.Error(), func(t *testing.T) {
+			h := newRecordingHandler()
+			conn := &failingConn{readErr: readErr, closed: make(chan struct{})}
+			s, err := networking.NewNetwork().NewSession(t.Context(), conn, stubConfig(t, &stubProtocol{}, h))
+			require.NoError(t, err)
 
-	ev := h.expect(t, evFailure)
-	require.ErrorIs(t, ev.err, errBoom)
-	select {
-	case <-conn.closed: // Session closes the connection on failure without explicit Close call.
-	case <-time.After(eventTimeout):
-		require.Fail(t, "connection was not closed after read failure")
+			ev := h.expect(t, evFailure)
+			require.ErrorIs(t, ev.err, readErr)
+			select {
+			case <-conn.closed: // Session closes the connection on failure without explicit Close call.
+			case <-time.After(eventTimeout):
+				require.Fail(t, "connection was not closed after read failure")
+			}
+			require.ErrorIs(t, s.Close(), readErr)
+			h.expectNoMore(t)
+		})
 	}
-	require.ErrorIs(t, s.Close(), errBoom)
-	h.expectNoMore(t)
+}
+
+// TestReadClosedConnection checks that errors of closed connection are reported as OnClose both before and after
+// the handshake.
+func TestReadClosedConnection(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	readErrors := []error{
+		io.EOF,
+		io.ErrClosedPipe,
+		&net.OpError{Op: "read", Net: "tcp", Err: net.ErrClosed},
+	}
+	for _, errno := range networking.ConnectionClosedErrnos { // Reset by peer, broken pipe, etc.
+		readErrors = append(readErrors, &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", errno)})
+	}
+	for _, readErr := range readErrors {
+		for _, prefix := range []string{"", "hello"} {
+			t.Run(fmt.Sprintf("%v after %q", readErr, prefix), func(t *testing.T) {
+				h := newRecordingHandler()
+				conn := &failingConn{data: []byte(prefix), readErr: readErr, closed: make(chan struct{})}
+				s, err := networking.NewNetwork().NewSession(t.Context(), conn, stubConfig(t, &stubProtocol{}, h))
+				require.NoError(t, err)
+
+				if prefix != "" {
+					h.expect(t, evHandshake)
+				}
+				h.expect(t, evClose)
+				require.NoError(t, s.Close())
+				h.expectNoMore(t)
+			})
+		}
+	}
 }
 
 func TestMessagesFraming(t *testing.T) {
@@ -864,14 +905,22 @@ func (h *recordingHandler) expectNoMore(t *testing.T) {
 	}
 }
 
-// failingConn fails every read with the given error.
+// failingConn returns the data, if any, and then fails every read with the given error.
 type failingConn struct {
+	data    []byte
 	readErr error
 	once    sync.Once
 	closed  chan struct{}
 }
 
-func (c *failingConn) Read([]byte) (int, error) { return 0, c.readErr }
+func (c *failingConn) Read(b []byte) (int, error) {
+	if len(c.data) > 0 {
+		n := copy(b, c.data)
+		c.data = c.data[n:]
+		return n, nil
+	}
+	return 0, c.readErr
+}
 
 func (c *failingConn) Write(b []byte) (int, error) { return len(b), nil }
 

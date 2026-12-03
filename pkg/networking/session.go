@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -349,8 +348,7 @@ func (s *Session) readHandshake() error {
 		if errors.Is(err, io.EOF) {
 			return ErrConnectionClosedOnRead
 		}
-		if errMsg := err.Error(); strings.Contains(errMsg, "closed") ||
-			strings.Contains(errMsg, "reset by peer") {
+		if isConnectionClosed(err) {
 			return errors.Join(ErrConnectionClosedOnRead, err) // Wrap the error with ErrConnectionClosedOnRead.
 		}
 		s.logger.Error("Failed to read handshake from connection", logging.Error(err))
@@ -375,9 +373,7 @@ func (s *Session) readMessage(hdr Header) error {
 		if errors.Is(err, io.EOF) {
 			return ErrConnectionClosedOnRead
 		}
-		if errMsg := err.Error(); strings.Contains(errMsg, "closed") ||
-			strings.Contains(errMsg, "reset by peer") ||
-			strings.Contains(errMsg, "broken pipe") { // In Docker network built on top of pipe, we get this error on close.
+		if isConnectionClosed(err) {
 			return errors.Join(ErrConnectionClosedOnRead, err) // Wrap the error with ErrConnectionClosedOnRead.
 		}
 		s.logger.Error("Failed to read header", logging.Error(err))
@@ -490,6 +486,23 @@ func (s *Session) asyncSendErr(ch chan<- error, err error) {
 		s.logger.Debug("Error sent to channel", logging.Error(err))
 	default:
 	}
+}
+
+// isConnectionClosed reports whether the read error means that the connection was closed, either locally or by
+// the other side. The error is examined by its identity, not by its message, so errors of a custom connection
+// have to wrap one of the standard errors to be recognized.
+func isConnectionClosed(err error) bool {
+	if errors.Is(err, io.EOF) || // Closed by the other side.
+		errors.Is(err, net.ErrClosed) || // Network connection closed locally.
+		errors.Is(err, io.ErrClosedPipe) { // Pipe closed by any side.
+		return true
+	}
+	for _, errno := range connectionClosedErrnos {
+		if errors.Is(err, errno) {
+			return true
+		}
+	}
+	return false
 }
 
 func suppressContextCancellationError(err error) error {
