@@ -497,7 +497,7 @@ func isConnectionClosed(err error) bool {
 		errors.Is(err, io.ErrClosedPipe) { // Pipe closed by any side.
 		return true
 	}
-	for _, errno := range connectionClosedErrnos {
+	for _, errno := range connectionClosedErrnos() {
 		if errors.Is(err, errno) {
 			return true
 		}

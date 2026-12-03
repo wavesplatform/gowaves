@@ -164,7 +164,7 @@ func TestIsConnectionClosed(t *testing.T) {
 			assert.Equal(t, test.expected, isConnectionClosed(test.err))
 		})
 	}
-	for _, errno := range connectionClosedErrnos {
+	for _, errno := range connectionClosedErrnos() {
 		t.Run(errno.Error(), func(t *testing.T) {
 			assert.True(t, isConnectionClosed(errno))
 			assert.True(t, isConnectionClosed(opError(errno)))

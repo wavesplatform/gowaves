@@ -261,7 +261,7 @@ func TestReadClosedConnection(t *testing.T) {
 		io.ErrClosedPipe,
 		&net.OpError{Op: "read", Net: "tcp", Err: net.ErrClosed},
 	}
-	for _, errno := range networking.ConnectionClosedErrnos { // Reset by peer, broken pipe, etc.
+	for _, errno := range networking.ConnectionClosedErrnos() { // Reset by peer, broken pipe, etc.
 		readErrors = append(readErrors, &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", errno)})
 	}
 	for _, readErr := range readErrors {
