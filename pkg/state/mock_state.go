@@ -20,10 +20,19 @@ func NewMockState(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *MockState {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &MockState{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -91,8 +100,8 @@ func (_c *MockState_ActivationHeight_Call) Run(run func(featureID int16)) *MockS
 	return _c
 }
 
-func (_c *MockState_ActivationHeight_Call) Return(v proto.Height, err error) *MockState_ActivationHeight_Call {
-	_c.Call.Return(v, err)
+func (_c *MockState_ActivationHeight_Call) Return(height proto.Height, err error) *MockState_ActivationHeight_Call {
+	_c.Call.Return(height, err)
 	return _c
 }
 
@@ -692,8 +701,8 @@ func (_c *MockState_ApprovalHeight_Call) Run(run func(featureID int16)) *MockSta
 	return _c
 }
 
-func (_c *MockState_ApprovalHeight_Call) Return(v proto.Height, err error) *MockState_ApprovalHeight_Call {
-	_c.Call.Return(v, err)
+func (_c *MockState_ApprovalHeight_Call) Return(height proto.Height, err error) *MockState_ApprovalHeight_Call {
+	_c.Call.Return(height, err)
 	return _c
 }
 
@@ -1064,8 +1073,8 @@ func (_c *MockState_BlockIDToHeight_Call) Run(run func(blockID proto.BlockID)) *
 	return _c
 }
 
-func (_c *MockState_BlockIDToHeight_Call) Return(v proto.Height, err error) *MockState_BlockIDToHeight_Call {
-	_c.Call.Return(v, err)
+func (_c *MockState_BlockIDToHeight_Call) Return(height proto.Height, err error) *MockState_BlockIDToHeight_Call {
+	_c.Call.Return(height, err)
 	return _c
 }
 
@@ -1266,8 +1275,8 @@ func (_c *MockState_BlockchainSettings_Call) RunAndReturn(run func() (*settings.
 }
 
 // BuildLocalEndorsementMessage provides a mock function for the type MockState
-func (_mock *MockState) BuildLocalEndorsementMessage(v proto.Height, blockID proto.BlockID) (proto.EndorsementCryptoMessage, error) {
-	ret := _mock.Called(v, blockID)
+func (_mock *MockState) BuildLocalEndorsementMessage(height proto.Height, blockID proto.BlockID) (proto.EndorsementCryptoMessage, error) {
+	ret := _mock.Called(height, blockID)
 
 	if len(ret) == 0 {
 		panic("no return value specified for BuildLocalEndorsementMessage")
@@ -1276,15 +1285,15 @@ func (_mock *MockState) BuildLocalEndorsementMessage(v proto.Height, blockID pro
 	var r0 proto.EndorsementCryptoMessage
 	var r1 error
 	if returnFunc, ok := ret.Get(0).(func(proto.Height, proto.BlockID) (proto.EndorsementCryptoMessage, error)); ok {
-		return returnFunc(v, blockID)
+		return returnFunc(height, blockID)
 	}
 	if returnFunc, ok := ret.Get(0).(func(proto.Height, proto.BlockID) proto.EndorsementCryptoMessage); ok {
-		r0 = returnFunc(v, blockID)
+		r0 = returnFunc(height, blockID)
 	} else {
 		r0 = ret.Get(0).(proto.EndorsementCryptoMessage)
 	}
 	if returnFunc, ok := ret.Get(1).(func(proto.Height, proto.BlockID) error); ok {
-		r1 = returnFunc(v, blockID)
+		r1 = returnFunc(height, blockID)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -1297,13 +1306,13 @@ type MockState_BuildLocalEndorsementMessage_Call struct {
 }
 
 // BuildLocalEndorsementMessage is a helper method to define mock.On call
-//   - v proto.Height
+//   - height proto.Height
 //   - blockID proto.BlockID
-func (_e *MockState_Expecter) BuildLocalEndorsementMessage(v any, blockID any) *MockState_BuildLocalEndorsementMessage_Call {
-	return &MockState_BuildLocalEndorsementMessage_Call{Call: _e.mock.On("BuildLocalEndorsementMessage", v, blockID)}
+func (_e *MockState_Expecter) BuildLocalEndorsementMessage(height any, blockID any) *MockState_BuildLocalEndorsementMessage_Call {
+	return &MockState_BuildLocalEndorsementMessage_Call{Call: _e.mock.On("BuildLocalEndorsementMessage", height, blockID)}
 }
 
-func (_c *MockState_BuildLocalEndorsementMessage_Call) Run(run func(v proto.Height, blockID proto.BlockID)) *MockState_BuildLocalEndorsementMessage_Call {
+func (_c *MockState_BuildLocalEndorsementMessage_Call) Run(run func(height proto.Height, blockID proto.BlockID)) *MockState_BuildLocalEndorsementMessage_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 proto.Height
 		if args[0] != nil {
@@ -1326,14 +1335,14 @@ func (_c *MockState_BuildLocalEndorsementMessage_Call) Return(endorsementCryptoM
 	return _c
 }
 
-func (_c *MockState_BuildLocalEndorsementMessage_Call) RunAndReturn(run func(v proto.Height, blockID proto.BlockID) (proto.EndorsementCryptoMessage, error)) *MockState_BuildLocalEndorsementMessage_Call {
+func (_c *MockState_BuildLocalEndorsementMessage_Call) RunAndReturn(run func(height proto.Height, blockID proto.BlockID) (proto.EndorsementCryptoMessage, error)) *MockState_BuildLocalEndorsementMessage_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // CheckRollbackHeightAuto provides a mock function for the type MockState
-func (_mock *MockState) CheckRollbackHeightAuto(v proto.Height) error {
-	ret := _mock.Called(v)
+func (_mock *MockState) CheckRollbackHeightAuto(height proto.Height) error {
+	ret := _mock.Called(height)
 
 	if len(ret) == 0 {
 		panic("no return value specified for CheckRollbackHeightAuto")
@@ -1341,7 +1350,7 @@ func (_mock *MockState) CheckRollbackHeightAuto(v proto.Height) error {
 
 	var r0 error
 	if returnFunc, ok := ret.Get(0).(func(proto.Height) error); ok {
-		r0 = returnFunc(v)
+		r0 = returnFunc(height)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -1354,12 +1363,12 @@ type MockState_CheckRollbackHeightAuto_Call struct {
 }
 
 // CheckRollbackHeightAuto is a helper method to define mock.On call
-//   - v proto.Height
-func (_e *MockState_Expecter) CheckRollbackHeightAuto(v any) *MockState_CheckRollbackHeightAuto_Call {
-	return &MockState_CheckRollbackHeightAuto_Call{Call: _e.mock.On("CheckRollbackHeightAuto", v)}
+//   - height proto.Height
+func (_e *MockState_Expecter) CheckRollbackHeightAuto(height any) *MockState_CheckRollbackHeightAuto_Call {
+	return &MockState_CheckRollbackHeightAuto_Call{Call: _e.mock.On("CheckRollbackHeightAuto", height)}
 }
 
-func (_c *MockState_CheckRollbackHeightAuto_Call) Run(run func(v proto.Height)) *MockState_CheckRollbackHeightAuto_Call {
+func (_c *MockState_CheckRollbackHeightAuto_Call) Run(run func(height proto.Height)) *MockState_CheckRollbackHeightAuto_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 proto.Height
 		if args[0] != nil {
@@ -1377,7 +1386,7 @@ func (_c *MockState_CheckRollbackHeightAuto_Call) Return(err error) *MockState_C
 	return _c
 }
 
-func (_c *MockState_CheckRollbackHeightAuto_Call) RunAndReturn(run func(v proto.Height) error) *MockState_CheckRollbackHeightAuto_Call {
+func (_c *MockState_CheckRollbackHeightAuto_Call) RunAndReturn(run func(height proto.Height) error) *MockState_CheckRollbackHeightAuto_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -1427,8 +1436,8 @@ func (_c *MockState_Close_Call) RunAndReturn(run func() error) *MockState_Close_
 }
 
 // CommittedGenerators provides a mock function for the type MockState
-func (_mock *MockState) CommittedGenerators(v proto.Height) ([]GeneratorInfo, error) {
-	ret := _mock.Called(v)
+func (_mock *MockState) CommittedGenerators(height proto.Height) ([]GeneratorInfo, error) {
+	ret := _mock.Called(height)
 
 	if len(ret) == 0 {
 		panic("no return value specified for CommittedGenerators")
@@ -1437,17 +1446,17 @@ func (_mock *MockState) CommittedGenerators(v proto.Height) ([]GeneratorInfo, er
 	var r0 []GeneratorInfo
 	var r1 error
 	if returnFunc, ok := ret.Get(0).(func(proto.Height) ([]GeneratorInfo, error)); ok {
-		return returnFunc(v)
+		return returnFunc(height)
 	}
 	if returnFunc, ok := ret.Get(0).(func(proto.Height) []GeneratorInfo); ok {
-		r0 = returnFunc(v)
+		r0 = returnFunc(height)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).([]GeneratorInfo)
 		}
 	}
 	if returnFunc, ok := ret.Get(1).(func(proto.Height) error); ok {
-		r1 = returnFunc(v)
+		r1 = returnFunc(height)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -1460,12 +1469,12 @@ type MockState_CommittedGenerators_Call struct {
 }
 
 // CommittedGenerators is a helper method to define mock.On call
-//   - v proto.Height
-func (_e *MockState_Expecter) CommittedGenerators(v any) *MockState_CommittedGenerators_Call {
-	return &MockState_CommittedGenerators_Call{Call: _e.mock.On("CommittedGenerators", v)}
+//   - height proto.Height
+func (_e *MockState_Expecter) CommittedGenerators(height any) *MockState_CommittedGenerators_Call {
+	return &MockState_CommittedGenerators_Call{Call: _e.mock.On("CommittedGenerators", height)}
 }
 
-func (_c *MockState_CommittedGenerators_Call) Run(run func(v proto.Height)) *MockState_CommittedGenerators_Call {
+func (_c *MockState_CommittedGenerators_Call) Run(run func(height proto.Height)) *MockState_CommittedGenerators_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 proto.Height
 		if args[0] != nil {
@@ -1483,7 +1492,7 @@ func (_c *MockState_CommittedGenerators_Call) Return(generatorInfos []GeneratorI
 	return _c
 }
 
-func (_c *MockState_CommittedGenerators_Call) RunAndReturn(run func(v proto.Height) ([]GeneratorInfo, error)) *MockState_CommittedGenerators_Call {
+func (_c *MockState_CommittedGenerators_Call) RunAndReturn(run func(height proto.Height) ([]GeneratorInfo, error)) *MockState_CommittedGenerators_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -1721,8 +1730,8 @@ func (_c *MockState_EstimatorVersion_Call) RunAndReturn(run func() (int, error))
 }
 
 // FindGenerator provides a mock function for the type MockState
-func (_mock *MockState) FindGenerator(v proto.Height, fn func(GeneratorInfo) bool) (GeneratorInfo, error) {
-	ret := _mock.Called(v, fn)
+func (_mock *MockState) FindGenerator(height proto.Height, fn func(GeneratorInfo) bool) (GeneratorInfo, error) {
+	ret := _mock.Called(height, fn)
 
 	if len(ret) == 0 {
 		panic("no return value specified for FindGenerator")
@@ -1731,15 +1740,15 @@ func (_mock *MockState) FindGenerator(v proto.Height, fn func(GeneratorInfo) boo
 	var r0 GeneratorInfo
 	var r1 error
 	if returnFunc, ok := ret.Get(0).(func(proto.Height, func(GeneratorInfo) bool) (GeneratorInfo, error)); ok {
-		return returnFunc(v, fn)
+		return returnFunc(height, fn)
 	}
 	if returnFunc, ok := ret.Get(0).(func(proto.Height, func(GeneratorInfo) bool) GeneratorInfo); ok {
-		r0 = returnFunc(v, fn)
+		r0 = returnFunc(height, fn)
 	} else {
 		r0 = ret.Get(0).(GeneratorInfo)
 	}
 	if returnFunc, ok := ret.Get(1).(func(proto.Height, func(GeneratorInfo) bool) error); ok {
-		r1 = returnFunc(v, fn)
+		r1 = returnFunc(height, fn)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -1752,13 +1761,13 @@ type MockState_FindGenerator_Call struct {
 }
 
 // FindGenerator is a helper method to define mock.On call
-//   - v proto.Height
+//   - height proto.Height
 //   - fn func(GeneratorInfo) bool
-func (_e *MockState_Expecter) FindGenerator(v any, fn any) *MockState_FindGenerator_Call {
-	return &MockState_FindGenerator_Call{Call: _e.mock.On("FindGenerator", v, fn)}
+func (_e *MockState_Expecter) FindGenerator(height any, fn any) *MockState_FindGenerator_Call {
+	return &MockState_FindGenerator_Call{Call: _e.mock.On("FindGenerator", height, fn)}
 }
 
-func (_c *MockState_FindGenerator_Call) Run(run func(v proto.Height, fn func(GeneratorInfo) bool)) *MockState_FindGenerator_Call {
+func (_c *MockState_FindGenerator_Call) Run(run func(height proto.Height, fn func(GeneratorInfo) bool)) *MockState_FindGenerator_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 proto.Height
 		if args[0] != nil {
@@ -1781,7 +1790,7 @@ func (_c *MockState_FindGenerator_Call) Return(generatorInfo GeneratorInfo, err 
 	return _c
 }
 
-func (_c *MockState_FindGenerator_Call) RunAndReturn(run func(v proto.Height, fn func(GeneratorInfo) bool) (GeneratorInfo, error)) *MockState_FindGenerator_Call {
+func (_c *MockState_FindGenerator_Call) RunAndReturn(run func(height proto.Height, fn func(GeneratorInfo) bool) (GeneratorInfo, error)) *MockState_FindGenerator_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -2143,8 +2152,8 @@ func (_c *MockState_Height_Call) Run(run func()) *MockState_Height_Call {
 	return _c
 }
 
-func (_c *MockState_Height_Call) Return(v proto.Height, err error) *MockState_Height_Call {
-	_c.Call.Return(v, err)
+func (_c *MockState_Height_Call) Return(height proto.Height, err error) *MockState_Height_Call {
+	_c.Call.Return(height, err)
 	return _c
 }
 
@@ -2867,8 +2876,8 @@ func (_c *MockState_LastFinalizedHeight_Call) Run(run func()) *MockState_LastFin
 	return _c
 }
 
-func (_c *MockState_LastFinalizedHeight_Call) Return(v proto.Height, err error) *MockState_LastFinalizedHeight_Call {
-	_c.Call.Return(v, err)
+func (_c *MockState_LastFinalizedHeight_Call) Return(height proto.Height, err error) *MockState_LastFinalizedHeight_Call {
+	_c.Call.Return(height, err)
 	return _c
 }
 
@@ -3042,8 +3051,8 @@ func (_c *MockState_MapR_Call) Run(run func(fn func(StateInfo) (any, error))) *M
 	return _c
 }
 
-func (_c *MockState_MapR_Call) Return(v any, err error) *MockState_MapR_Call {
-	_c.Call.Return(v, err)
+func (_c *MockState_MapR_Call) Return(anyMoqParam any, err error) *MockState_MapR_Call {
+	_c.Call.Return(anyMoqParam, err)
 	return _c
 }
 

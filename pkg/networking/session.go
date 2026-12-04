@@ -8,9 +8,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/netip"
-	"strings"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,29 +20,65 @@ import (
 	"github.com/wavesplatform/gowaves/pkg/logging"
 )
 
+// writeDeadliner is implemented by connections that support write deadlines, e.g. [net.Conn].
+type writeDeadliner interface {
+	SetWriteDeadline(t time.Time) error
+}
+
+// States of the incoming handshake. The state leaves handshakePending only once, so the handshake accepted for
+// processing, the expired timeout and the closing of the session exclude each other.
+const (
+	handshakePending  int32 = iota // Handshake is not received yet.
+	handshakeReceived              // Handshake was read from the connection in time.
+	handshakeTimedOut              // Handshake timeout expired before the handshake was received.
+	handshakeAborted               // Session was closed before the handshake was received.
+)
+
+// Session is passed to Protocol as Endpoint and to Handler as EndpointWriter.
+var (
+	_ Endpoint       = (*Session)(nil)
+	_ EndpointWriter = (*Session)(nil)
+)
+
 // Session is used to wrap a reliable ordered connection.
 type Session struct {
 	g      *execution.TaskGroup
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	config *Config
+	// Parameters of the session taken from the Config on creation.
+	protocol          Protocol
+	handler           Handler
+	writeTimeout      time.Duration // Timeout of writing a message to the connection.
+	keepAliveInterval time.Duration // Interval between keep-alive messages, used only if keep-alive is enabled.
+	handshakeTimeout  time.Duration // Time given to the other side to send its handshake, zero if disabled.
+	maxMessageSize    int           // Maximum size of an incoming message, header and payload, zero if not limited.
+	// Maximum size of the message which receiving buffer is kept for the next messages, zero if not limited.
+	receiveBufferLimit int
+
 	logger *slog.Logger
 	tp     *timerPool
 
-	connWriteLock sync.Mutex         // connLock is used to lock the connection for Write and Close.
-	conn          io.ReadWriteCloser // conn is the underlying connection.
-	connErr       error              // Stores the error encountered while closing the underlying connection, if any.
-	bufRead       *bufio.Reader      // buffered reader wrapped around the connection.
+	conn    io.ReadWriteCloser // conn is the underlying connection.
+	connErr error              // Stores the error encountered while closing the underlying connection, if any.
+	bufRead *bufio.Reader      // buffered reader wrapped around the connection.
 
 	localAddrPort  netip.AddrPort // Connection local address.
 	remoteAddrPort netip.AddrPort // Connection remote address.
 
-	receiveLock   sync.Mutex    // Guards the receiveBuffer.
-	receiveBuffer *bytes.Buffer // receiveBuffer is used to store the incoming data.
+	// receiveBuffer is used to store the incoming message. It is accessed only by receiveLoop and by OnReceive
+	// handler invoked from it, so no locking is required.
+	receiveBuffer bytes.Buffer
 
 	sendLock sync.Mutex       // Guards the sendCh.
 	sendCh   chan *sendPacket // sendCh is used to send data to the connection.
+
+	handshakeState atomic.Int32 // State of the incoming handshake, see handshakePending and others.
+	handshakeTimer *time.Timer  // Closes the session if the handshake is not received in time, nil if disabled.
+
+	created time.Time // The moment of creation of the session, the origin of its monotonic clock.
+	// The moment since which receiveLoop is waiting for data from the connection, zero if it is not waiting.
+	readWaitingSince atomic.Int64
 
 	receiving   atomic.Bool // Indicates that receiveLoop already running.
 	established atomic.Bool // Indicates that incoming Handshake was successfully accepted.
@@ -53,18 +90,12 @@ type Session struct {
 }
 
 // NewSession is used to construct a new session.
-func newSession(ctx context.Context, config *Config, conn io.ReadWriteCloser, tp *timerPool) (*Session, error) {
-	if config.protocol == nil {
-		return nil, ErrInvalidConfigurationNoProtocol
+func newSession(ctx context.Context, config Config, conn io.ReadWriteCloser, tp *timerPool) (*Session, error) {
+	if err := config.validate(); err != nil {
+		return nil, err
 	}
-	if config.handler == nil {
-		return nil, ErrInvalidConfigurationNoHandler
-	}
-	if config.keepAlive && config.keepAliveInterval <= 0 {
-		return nil, ErrInvalidConfigurationNoKeepAliveInterval
-	}
-	if config.connectionWriteTimeout <= 0 {
-		return nil, ErrInvalidConfigurationNoWriteTimeout
+	if conn == nil {
+		return nil, ErrNilConnection
 	}
 	if tp == nil {
 		return nil, ErrEmptyTimerPool
@@ -72,16 +103,22 @@ func newSession(ctx context.Context, config *Config, conn io.ReadWriteCloser, tp
 
 	sCtx, cancel := context.WithCancel(ctx)
 	s := &Session{
-		g:              execution.NewTaskGroup(suppressContextCancellationError),
-		ctx:            sCtx,
-		cancel:         cancel,
-		config:         config,
-		tp:             tp,
-		conn:           conn,
-		localAddrPort:  localAddressFromConnOrZero(conn),
-		remoteAddrPort: remoteAddressFromConnOrZero(conn),
-		bufRead:        bufio.NewReader(conn),
-		sendCh:         make(chan *sendPacket, 1), // TODO: Make the size of send channel configurable.
+		g:                  execution.NewTaskGroup(suppressContextCancellationError),
+		ctx:                sCtx,
+		cancel:             cancel,
+		protocol:           config.protocol,
+		handler:            config.handler,
+		writeTimeout:       config.connectionWriteTimeout,
+		keepAliveInterval:  config.keepAliveInterval,
+		handshakeTimeout:   config.handshakeTimeout,
+		receiveBufferLimit: config.receiveBufferLimit,
+		maxMessageSize:     config.maxMessageSize,
+		tp:                 tp,
+		conn:               conn,
+		localAddrPort:      localAddressFromConnOrZero(conn),
+		remoteAddrPort:     remoteAddressFromConnOrZero(conn),
+		sendCh:             make(chan *sendPacket, config.sendQueueSize),
+		created:            time.Now(),
 	}
 
 	slogHandler := config.slogHandler
@@ -95,10 +132,15 @@ func newSession(ctx context.Context, config *Config, conn io.ReadWriteCloser, tp
 	}
 	attrs := append(sa[:], config.attributes...)
 	s.logger = slog.New(slogHandler).With(attrs...)
+	s.bufRead = bufio.NewReader(activityReader{s: s, r: conn})
+
+	if config.handshakeTimeout > 0 {
+		s.handshakeTimer = time.AfterFunc(config.handshakeTimeout, s.onHandshakeTimeout)
+	}
 
 	s.g.Run(s.receiveLoop)
 	s.g.Run(s.sendLoop)
-	if s.config.keepAlive {
+	if config.keepAlive {
 		s.g.Run(s.keepaliveLoop)
 	}
 
@@ -136,11 +178,16 @@ func (s *Session) RemoteAddrPort() netip.AddrPort {
 // drain is used to close underlying connection and stop the session loops.
 func (s *Session) drain() {
 	if s.draining.CompareAndSwap(false, true) {
+		// Session is closing, the handshake timeout is not relevant anymore.
+		s.handshakeState.CompareAndSwap(handshakePending, handshakeAborted)
+		if s.handshakeTimer != nil {
+			s.handshakeTimer.Stop()
+		}
 		s.logger.Debug("Closing underlying connection")
-		s.connWriteLock.Lock()
+		// The connection is closed without waiting for the write in progress, otherwise the write blocked by
+		// the peer that stopped reading would block the closing forever. Closing interrupts such write.
 		clErr := s.conn.Close() // Close the underlying connection.
 		s.connErr = clErr       // Store the connection close error to the session error.
-		s.connWriteLock.Unlock()
 		if clErr != nil {
 			s.logger.Warn("Failed to close underlying connection", logging.Error(clErr))
 		} else {
@@ -148,6 +195,15 @@ func (s *Session) drain() {
 		}
 		s.logger.Debug("Stopping session loops")
 		s.cancel() // Cancel the underlying context to interrupt the loops.
+	}
+}
+
+// onHandshakeTimeout is called by the handshake timer. It closes the connection to interrupt the blocked read of
+// the handshake, so it works with connections that do not support deadlines.
+func (s *Session) onHandshakeTimeout() {
+	if s.handshakeState.CompareAndSwap(handshakePending, handshakeTimedOut) {
+		s.logger.Debug("Handshake timeout expired", slog.Duration("timeout", s.handshakeTimeout))
+		s.drain()
 	}
 }
 
@@ -191,7 +247,7 @@ func (s *Session) waitForSend(data []byte) error {
 	errCh := make(chan error, 1)
 
 	timer := s.tp.Get()
-	timer.Reset(s.config.connectionWriteTimeout)
+	timer.Reset(s.writeTimeout)
 	defer s.tp.Put(timer)
 
 	if s.logger.Enabled(s.ctx, slog.LevelDebug) {
@@ -210,13 +266,15 @@ func (s *Session) waitForSend(data []byte) error {
 
 	select {
 	case err, ok := <-errCh:
-		if !ok { // Channel was closed by sendLoop (successful send).
-			s.logger.Debug("Data sent successfully")
-			return nil // No error, data was sent successfully.
-		}
-		s.logger.Debug("Error sending data", logging.Error(err))
-		return err
+		return s.sendResult(err, ok)
 	case <-s.ctx.Done():
+		// The session is shut down by sendLoop right after reporting the failed write, so the result
+		// of the send could be already available, prefer it to the less informative shutdown error.
+		select {
+		case err, ok := <-errCh:
+			return s.sendResult(err, ok)
+		default:
+		}
 		s.logger.Debug("Session shutdown while waiting send error")
 		return ErrSessionShutdown
 	case <-timer.C:
@@ -225,62 +283,92 @@ func (s *Session) waitForSend(data []byte) error {
 	}
 }
 
+// sendResult converts the value received from the error channel of the packet into the result of sending.
+func (s *Session) sendResult(err error, ok bool) error {
+	if !ok { // Channel was closed by sendLoop (successful send).
+		s.logger.Debug("Data sent successfully")
+		return nil // No error, data was sent successfully.
+	}
+	s.logger.Debug("Error sending data", logging.Error(err))
+	return err
+}
+
 // sendLoop is a long-running goroutine that sends data to the connection.
 func (s *Session) sendLoop() error {
 	var dataBuf bytes.Buffer
 	defer s.drain()
 	for {
-		dataBuf.Reset()
-
 		select {
 		case <-s.ctx.Done():
 			s.logger.Debug("Exiting connection send loop")
 			return s.ctx.Err()
 
 		case packet := <-s.sendCh:
-			packet.mu.Lock()
-			_, rErr := dataBuf.ReadFrom(packet.r)
-			if rErr != nil {
-				packet.mu.Unlock()
-				s.logger.Error("Failed to copy data into buffer", logging.Error(rErr))
-				s.asyncSendErr(packet.err, rErr)
-				return rErr
+			dataBuf.Reset()
+			if err := s.writePacket(packet, &dataBuf); err != nil {
+				s.asyncSendErr(packet.err, err)
+				return err
 			}
-			packet.mu.Unlock()
-
-			if dataBuf.Len() > 0 {
-				data := dataBuf.Bytes()
-				if s.logger.Enabled(s.ctx, slog.LevelDebug) {
-					s.logger.Debug("Sending data to connection", slog.Int("len", len(data)), logging.Data(data))
-				}
-				written, err := s.writeConnIfNotClosed(data)
-				if err != nil {
-					s.logger.Error("Failed to write data into connection", logging.Error(err))
-					s.asyncSendErr(packet.err, err)
-					return err
-				}
-				if written {
-					s.logger.Debug("Data written into connection")
-				}
-			}
-
 			// No error, close the channel.
 			close(packet.err)
 		}
 	}
 }
 
-func (s *Session) writeConnIfNotClosed(b []byte) (bool, error) {
-	s.connWriteLock.Lock()
-	defer s.connWriteLock.Unlock()
-
-	// Check if the session is closing or the context is done before writing to the connection
-	// (in case of parent context cancellation).
-	if s.closing.Load() || s.ctx.Err() != nil {
-		return false, nil
+// writePacket copies the data of the packet into the given empty buffer and writes it to the connection.
+// The buffer is provided by sendLoop to be reused for all packets.
+func (s *Session) writePacket(packet *sendPacket, dataBuf *bytes.Buffer) error {
+	packet.mu.Lock()
+	_, rErr := dataBuf.ReadFrom(packet.r)
+	packet.mu.Unlock()
+	if rErr != nil {
+		s.logger.Error("Failed to copy data into buffer", logging.Error(rErr))
+		return rErr
+	}
+	if dataBuf.Len() == 0 {
+		return nil // Nothing to write.
 	}
 
-	_, err := s.conn.Write(b) // TODO: We are locking here, because no timeout set on connection itself.
+	data := dataBuf.Bytes()
+	if s.logger.Enabled(s.ctx, slog.LevelDebug) {
+		s.logger.Debug("Sending data to connection", slog.Int("len", len(data)), logging.Data(data))
+	}
+	written, err := s.writeConnIfNotClosed(data)
+	if err != nil {
+		s.logger.Error("Failed to write data into connection", logging.Error(err))
+		return err
+	}
+	if written {
+		s.logger.Debug("Data written into connection")
+	}
+	return nil
+}
+
+func (s *Session) writeConnIfNotClosed(b []byte) (bool, error) {
+	// Check if the session is closing or the context is done before writing to the connection
+	// (in case of parent context cancellation). In both cases the write is skipped without an error.
+	if s.closing.Load() {
+		return false, nil
+	}
+	select {
+	case <-s.ctx.Done():
+		return false, nil
+	default:
+	}
+
+	// Only sendLoop writes to the connection, so no locking is required here.
+	// If the connection supports deadlines, the write is limited by the connection write timeout. Otherwise,
+	// the blocked write is interrupted only by closing the connection.
+	if wd, ok := s.conn.(writeDeadliner); ok {
+		if err := wd.SetWriteDeadline(time.Now().Add(s.writeTimeout)); err != nil {
+			return false, fmt.Errorf("failed to set write deadline: %w", err)
+		}
+	}
+	_, err := s.conn.Write(b)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		// The message could be written partially, so the stream is broken and the session has to be closed.
+		return true, errors.Join(ErrConnectionWriteTimeout, err)
+	}
 	return true, err
 }
 
@@ -294,10 +382,10 @@ func (s *Session) receiveLoop() error {
 	for {
 		if err := s.receive(); err != nil {
 			if errors.Is(err, ErrConnectionClosedOnRead) {
-				s.config.handler.OnClose(s)
+				s.handler.OnClose(s)
 				return nil // Exit normally on connection close.
 			}
-			s.config.handler.OnFailure(s, err)
+			s.handler.OnFailure(s, err)
 			return err
 		}
 	}
@@ -305,7 +393,7 @@ func (s *Session) receiveLoop() error {
 
 func (s *Session) receive() error {
 	if s.established.Load() {
-		hdr := s.config.protocol.EmptyHeader()
+		hdr := s.protocol.EmptyHeader()
 		return s.readMessage(hdr)
 	}
 	return s.readHandshake()
@@ -314,29 +402,44 @@ func (s *Session) receive() error {
 func (s *Session) readHandshake() error {
 	s.logger.Debug("Reading handshake")
 
-	hs := s.config.protocol.EmptyHandshake()
+	hs := s.protocol.EmptyHandshake()
 	_, err := hs.ReadFrom(s.bufRead)
 	if err != nil {
+		if s.handshakeState.Load() == handshakeTimedOut {
+			// The read was interrupted by the handshake timer, the read error is only a consequence.
+			s.logger.Error("Handshake was not received in time")
+			return ErrHandshakeTimeout
+		}
 		if errors.Is(err, io.EOF) {
 			return ErrConnectionClosedOnRead
 		}
-		if errMsg := err.Error(); strings.Contains(errMsg, "closed") ||
-			strings.Contains(errMsg, "reset by peer") {
+		if isConnectionClosed(err) {
 			return errors.Join(ErrConnectionClosedOnRead, err) // Wrap the error with ErrConnectionClosedOnRead.
 		}
 		s.logger.Error("Failed to read handshake from connection", logging.Error(err))
 		return err
 	}
+	if !s.handshakeState.CompareAndSwap(handshakePending, handshakeReceived) {
+		// The handshake arrived at the same moment the timeout expired or the session was closed.
+		if s.handshakeState.Load() == handshakeTimedOut {
+			s.logger.Error("Handshake was not received in time")
+			return ErrHandshakeTimeout
+		}
+		return ErrConnectionClosedOnRead
+	}
+	if s.handshakeTimer != nil {
+		s.handshakeTimer.Stop()
+	}
 	s.logger.Debug("Handshake successfully read")
 
-	if !s.config.protocol.IsAcceptableHandshake(s, hs) {
+	if !s.protocol.IsAcceptableHandshake(s, hs) {
 		s.logger.Error("Handshake is not acceptable")
-		s.config.handler.OnHandshakeFailed(s, hs)
+		s.handler.OnHandshakeFailed(s, hs)
 		return ErrUnacceptableHandshake
 	}
 	// Handshake is acceptable, we can switch the session into established state.
 	s.established.Store(true)
-	s.config.handler.OnHandshake(s, hs)
+	s.handler.OnHandshake(s, hs)
 	return nil
 }
 
@@ -346,20 +449,23 @@ func (s *Session) readMessage(hdr Header) error {
 		if errors.Is(err, io.EOF) {
 			return ErrConnectionClosedOnRead
 		}
-		if errMsg := err.Error(); strings.Contains(errMsg, "closed") ||
-			strings.Contains(errMsg, "reset by peer") ||
-			strings.Contains(errMsg, "broken pipe") { // In Docker network built on top of pipe, we get this error on close.
+		if isConnectionClosed(err) {
 			return errors.Join(ErrConnectionClosedOnRead, err) // Wrap the error with ErrConnectionClosedOnRead.
 		}
 		s.logger.Error("Failed to read header", logging.Error(err))
 		return err
 	}
-	if !s.config.protocol.IsAcceptableMessage(s, hdr) {
+	if err := s.checkMessageSize(hdr); err != nil {
+		s.logger.Error("Unacceptable size of message", logging.Error(err))
+		return err
+	}
+	if !s.protocol.IsAcceptableMessage(s, hdr) {
 		// We have to discard the remaining part of the message.
 		if _, err := io.CopyN(io.Discard, s.bufRead, int64(hdr.PayloadLength())); err != nil {
 			s.logger.Error("Failed to discard message", logging.Error(err))
 			return err
 		}
+		return nil // The message is skipped, continue with the next one.
 	}
 	// Read the new data
 	if err := s.readMessagePayload(hdr, s.bufRead); err != nil {
@@ -369,69 +475,151 @@ func (s *Session) readMessage(hdr Header) error {
 	return nil
 }
 
-func (s *Session) readMessagePayload(hdr Header, conn io.Reader) error {
-	// Wrap in a limited reader
-	s.logger.Debug("Reading message payload", "len", hdr.PayloadLength())
-	conn = io.LimitReader(conn, int64(hdr.PayloadLength()))
-
-	// Copy into buffer
-	s.receiveLock.Lock()
-	defer s.receiveLock.Unlock()
-
-	if s.receiveBuffer == nil {
-		// Allocate the receiving buffer just-in-time to fit the full message.
-		s.receiveBuffer = bytes.NewBuffer(make([]byte, 0, hdr.HeaderLength()+hdr.PayloadLength()))
+// checkMessageSize checks the size of the message declared by its header before anything is allocated or read
+// for the message.
+func (s *Session) checkMessageSize(hdr Header) error {
+	size := uint64(hdr.HeaderLength()) + uint64(hdr.PayloadLength())
+	limit := uint64(math.MaxInt) // The size is converted to int later, on 32-bit platforms it matters.
+	if s.maxMessageSize > 0 {
+		limit = uint64(s.maxMessageSize)
 	}
-	defer s.receiveBuffer.Reset()
-	_, err := hdr.WriteTo(s.receiveBuffer)
+	if size > limit {
+		return fmt.Errorf("%w: declared size %d bytes exceeds the limit of %d bytes", ErrMessageTooLarge, size, limit)
+	}
+	return nil
+}
+
+func (s *Session) readMessagePayload(hdr Header, conn io.Reader) error {
+	payloadLen := int(hdr.PayloadLength())
+	s.logger.Debug("Reading message payload", "len", payloadLen)
+
+	// Make room for the full message. The buffer is empty here, so it is reused if its capacity is sufficient,
+	// otherwise bytes.Buffer allocates a bigger one.
+	size := int(hdr.HeaderLength()) + payloadLen
+	s.receiveBuffer.Grow(size)
+	// The size of the message is used to decide on releasing the buffer, because the handler may read it out.
+	defer s.releaseReceiveBuffer(size)
+	_, err := hdr.WriteTo(&s.receiveBuffer)
 	if err != nil {
 		s.logger.Error("Failed to write header to receiving buffer", logging.Error(err))
 		return err
 	}
-	n, err := io.Copy(s.receiveBuffer, conn)
+	// Read the payload directly into the spare capacity of the buffer. Reading with io.Copy is not used, because
+	// it always requires additional free space in the buffer, so the buffer of the exact size would be reallocated.
+	s.receiveBuffer.Grow(payloadLen) // Does nothing, unless the header has written more than its declared length.
+	payload := s.receiveBuffer.AvailableBuffer()[:payloadLen]
+	n, err := io.ReadFull(conn, payload)
 	if err != nil {
-		s.logger.Error("Failed to copy payload to receiving buffer", logging.Error(err))
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			// The connection was closed by the other side in the middle of the message.
+			s.logger.Error("Incomplete message payload", "expected", payloadLen, "actual", n)
+			return io.ErrUnexpectedEOF
+		}
+		s.logger.Error("Failed to read payload to receiving buffer", logging.Error(err))
 		return err
 	}
+	_, _ = s.receiveBuffer.Write(payload) // Appends the bytes that are already in place, never fails.
 	s.logger.Debug("Message payload successfully read", "len", n)
 
-	// We lock the buffer from modification on the time of invocation of OnReceive handler.
+	// The buffer is not modified during the invocation of OnReceive handler, the next message is read after it.
 	// The slice of bytes passed into the handler is only valid for the duration of the handler invocation.
 	// So inside the handler better deserialize message or make a copy of the bytes.
 	if s.logger.Enabled(s.ctx, slog.LevelDebug) {
 		s.logger.Debug("Invoking OnReceive handler", logging.Data(s.receiveBuffer.Bytes()))
 	}
-	s.config.handler.OnReceive(s, s.receiveBuffer) // Invoke OnReceive handler.
+	s.handler.OnReceive(s, &s.receiveBuffer) // Invoke OnReceive handler.
 	return nil
 }
 
-// keepaliveLoop is a long-running goroutine that periodically sends a Ping message to keep the connection alive.
+// releaseReceiveBuffer prepares the receiving buffer for the next message after the message of the given size
+// was handled.
+// The buffer is reused, unless the message was bigger than the limit: in this case the buffer is dropped, so the
+// memory taken by an unusually big message is not held for the rest of the session's life.
+//
+// The decision is made by the size of the message, not by the capacity of the buffer, because bytes.Buffer grows
+// by doubling and its capacity can exceed the limit for a message that fits it. So the capacity of the kept
+// buffer can be up to about twice the limit.
+func (s *Session) releaseReceiveBuffer(messageSize int) {
+	if s.receiveBufferLimit > 0 && messageSize > s.receiveBufferLimit {
+		s.receiveBuffer = bytes.Buffer{}
+		return
+	}
+	s.receiveBuffer.Reset()
+}
+
+// keepaliveLoop is a long-running goroutine that periodically sends a Ping message to keep the connection alive
+// and checks that the other side responds to it.
 func (s *Session) keepaliveLoop() error {
 	defer s.drain()
+	var pingSentAt int64 // The moment of sending the previous ping, zero if no ping was sent yet.
 	for {
 		select {
 		case <-s.ctx.Done():
 			return s.ctx.Err()
-		case <-time.After(s.config.keepAliveInterval):
-			if s.established.Load() {
-				// Get actual Ping message from Protocol.
-				p, pErr := s.config.protocol.Ping()
-				if pErr != nil {
-					s.logger.Error("Failed to get ping message", logging.Error(pErr))
-					return errors.Join(ErrKeepAliveProtocolFailure, pErr)
-				}
-				if sndErr := s.waitForSend(p); sndErr != nil {
-					if errors.Is(sndErr, ErrSessionShutdown) {
-						return nil // Exit normally on session termination.
-					}
-					s.logger.Error("Failed to send ping message", logging.Error(sndErr))
-					fErr := errors.Join(ErrKeepAliveTimeout, sndErr)
-					s.config.handler.OnFailure(s, fErr)
-					return fErr
-				}
+		case <-time.After(s.keepAliveInterval):
+			if !s.established.Load() {
+				continue // No pings before the handshake, the handshake timeout works there.
+			}
+			if pingSentAt != 0 && s.receivedNothingSince(pingSentAt) {
+				s.logger.Error("No response to ping message", slog.Duration("interval", s.keepAliveInterval))
+				s.handler.OnFailure(s, ErrKeepAliveNoResponse)
+				return ErrKeepAliveNoResponse
+			}
+			// The moment is taken before sending, so the fastest response is always after it.
+			pingSentAt = s.now()
+			if err := s.sendPing(); err != nil || s.ctx.Err() != nil {
+				return err
 			}
 		}
 	}
+}
+
+// sendPing sends the Ping message provided by the Protocol. It returns nil if the session is shut down.
+func (s *Session) sendPing() error {
+	// Get actual Ping message from Protocol.
+	p, pErr := s.protocol.Ping()
+	if pErr != nil {
+		s.logger.Error("Failed to get ping message", logging.Error(pErr))
+		return errors.Join(ErrKeepAliveProtocolFailure, pErr)
+	}
+	if sndErr := s.waitForSend(p); sndErr != nil {
+		if errors.Is(sndErr, ErrSessionShutdown) {
+			return nil // Exit normally on session termination.
+		}
+		s.logger.Error("Failed to send ping message", logging.Error(sndErr))
+		fErr := errors.Join(ErrKeepAliveTimeout, sndErr)
+		s.handler.OnFailure(s, fErr)
+		return fErr
+	}
+	return nil
+}
+
+// now returns the current moment on the monotonic clock of the session. It is never zero.
+func (s *Session) now() int64 {
+	return int64(time.Since(s.created)) + 1
+}
+
+// receivedNothingSince reports whether the receiving loop is waiting for data from the connection since the given
+// moment or earlier, so not a single byte was received after it.
+//
+// If the loop is not waiting for data at the moment, e.g. it is busy with a slow handler, it reports false:
+// the other side cannot be blamed for the data the session did not try to read.
+func (s *Session) receivedNothingSince(moment int64) bool {
+	waitingSince := s.readWaitingSince.Load()
+	return waitingSince != 0 && waitingSince <= moment
+}
+
+// activityReader wraps the connection to track the moment since which the receiving loop is waiting for data.
+// Every read that returns starts the tracking anew on the next read, so any received data counts as activity.
+type activityReader struct {
+	s *Session
+	r io.Reader
+}
+
+func (a activityReader) Read(p []byte) (int, error) {
+	a.s.readWaitingSince.Store(a.s.now())
+	defer a.s.readWaitingSince.Store(0)
+	return a.r.Read(p)
 }
 
 // sendPacket is used to send data.
@@ -455,6 +643,23 @@ func (s *Session) asyncSendErr(ch chan<- error, err error) {
 		s.logger.Debug("Error sent to channel", logging.Error(err))
 	default:
 	}
+}
+
+// isConnectionClosed reports whether the read error means that the connection was closed, either locally or by
+// the other side. The error is examined by its identity, not by its message, so errors of a custom connection
+// have to wrap one of the standard errors to be recognized.
+func isConnectionClosed(err error) bool {
+	if errors.Is(err, io.EOF) || // Closed by the other side.
+		errors.Is(err, net.ErrClosed) || // Network connection closed locally.
+		errors.Is(err, io.ErrClosedPipe) { // Pipe closed by any side.
+		return true
+	}
+	for _, errno := range connectionClosedErrnos() {
+		if errors.Is(err, errno) {
+			return true
+		}
+	}
+	return false
 }
 
 func suppressContextCancellationError(err error) error {
@@ -481,6 +686,16 @@ func remoteAddressFromConnOrZero(conn io.ReadWriteCloser) netip.AddrPort {
 func addressPortFromAddr(addr net.Addr) netip.AddrPort {
 	if addr == nil {
 		return netip.AddrPort{} // Return zero AddrPort if address is nil.
+	}
+	if tcpAddr, ok := addr.(*net.TCPAddr); ok {
+		// The usual case, no need to format the address and parse it back.
+		ap := tcpAddr.AddrPort()
+		if !ap.IsValid() {
+			return netip.AddrPort{} // Return zero AddrPort for nil or incomplete TCP address.
+		}
+		// IPv4 address can be stored in IPv6 form, e.g. for connections accepted by a dual-stack listener.
+		// Convert it to plain IPv4, the same way as it is printed by the address itself.
+		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 	}
 	ap, err := netip.ParseAddrPort(addr.String())
 	if err != nil {

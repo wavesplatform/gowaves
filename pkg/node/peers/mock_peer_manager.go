@@ -21,10 +21,19 @@ func NewMockPeerManager(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *MockPeerManager {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &MockPeerManager{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -215,8 +224,8 @@ func (_c *MockPeerManager_BlackList_Call) Run(run func()) *MockPeerManager_Black
 	return _c
 }
 
-func (_c *MockPeerManager_BlackList_Call) Return(vs []storage.BlackListedPeer) *MockPeerManager_BlackList_Call {
-	_c.Call.Return(vs)
+func (_c *MockPeerManager_BlackList_Call) Return(blackListedPeers []storage.BlackListedPeer) *MockPeerManager_BlackList_Call {
+	_c.Call.Return(blackListedPeers)
 	return _c
 }
 
@@ -767,8 +776,8 @@ func (_c *MockPeerManager_Score_Call) Run(run func(p peer.Peer)) *MockPeerManage
 	return _c
 }
 
-func (_c *MockPeerManager_Score_Call) Return(v *proto.Score, err error) *MockPeerManager_Score_Call {
-	_c.Call.Return(v, err)
+func (_c *MockPeerManager_Score_Call) Return(score *proto.Score, err error) *MockPeerManager_Score_Call {
+	_c.Call.Return(score, err)
 	return _c
 }
 
