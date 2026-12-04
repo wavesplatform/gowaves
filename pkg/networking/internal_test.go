@@ -60,6 +60,7 @@ func TestConfigIsValue(t *testing.T) {
 			WithKeepAliveInterval(time.Hour).
 			WithKeepAliveDisabled().
 			WithSendQueueSize(42).
+			WithReceiveBufferLimit(42).
 			WithSlogAttributes(slog.String("derived", "attr"))
 		assert.Equal(t, original, base)
 		assert.NotEqual(t, base, derived)
@@ -137,6 +138,8 @@ func TestErrorCategories(t *testing.T) {
 			"invalid configuration: invalid send queue size value"},
 		{ErrInvalidConfigurationHandshakeTimeout, ErrInvalidConfiguration,
 			"invalid configuration: invalid handshake timeout value"},
+		{ErrInvalidConfigurationReceiveBufferLimit, ErrInvalidConfiguration,
+			"invalid configuration: invalid receive buffer limit value"},
 		{ErrEmptyTimerPool, ErrInvalidConfiguration, "empty timer pool"},
 		{ErrUnacceptableHandshake, ErrProtocol, "handshake is not accepted"},
 		{ErrKeepAliveProtocolFailure, ErrProtocol, "protocol failed to provide a keep-alive message"},

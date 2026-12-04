@@ -58,6 +58,9 @@ func TestNewSessionConfigValidation(t *testing.T) {
 		{"negative handshake timeout",
 			networking.NewConfig().WithProtocol(p).WithHandler(h).WithHandshakeTimeout(-time.Second),
 			networking.ErrInvalidConfigurationHandshakeTimeout},
+		{"negative receive buffer limit",
+			networking.NewConfig().WithProtocol(p).WithHandler(h).WithReceiveBufferLimit(-1),
+			networking.ErrInvalidConfigurationReceiveBufferLimit},
 		{"negative send queue size", networking.NewConfig().WithProtocol(p).WithHandler(h).WithSendQueueSize(-1),
 			networking.ErrInvalidConfigurationSendQueueSize},
 	} {
@@ -562,6 +565,135 @@ func TestLargeMessageBetweenSmallOnes(t *testing.T) {
 		require.Len(t, ev.data, 4+len(msg))
 		assert.True(t, bytes.Equal(encodeMessage(msg), ev.data))
 	}
+}
+
+func TestReceiveBufferLimit(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	const (
+		limit  = 1024
+		small  = 16
+		medium = 512
+		big    = 8 * limit
+	)
+	// receive sends the message with the payload of the given size and returns the capacity of the receiving
+	// buffer of the session observed by the handler.
+	receive := func(t *testing.T, peer net.Conn, h *bufferCapHandler, size int) int {
+		t.Helper()
+		msg := encodeMessage(string(bytes.Repeat([]byte{'x'}, size)))
+		writeAll(t, peer, msg)
+		ev := h.expect(t, evReceive)
+		require.True(t, bytes.Equal(msg, ev.data))
+		bufCap := <-h.caps // The capacity is recorded before the event, so it is already here.
+		require.GreaterOrEqual(t, bufCap, len(msg))
+		return bufCap
+	}
+	start := func(t *testing.T, conf networking.Config, h *bufferCapHandler) (*networking.Session, net.Conn) {
+		t.Helper()
+		local, peer := net.Pipe()
+		s, err := networking.NewNetwork().NewSession(t.Context(), local, conf.WithSlogHandler(slog.DiscardHandler))
+		require.NoError(t, err)
+		writeAll(t, peer, []byte("hello"))
+		h.expect(t, evHandshake)
+		return s, peer
+	}
+
+	t.Run("buffer is released after big message", func(t *testing.T) {
+		h := newBufferCapHandler()
+		s, peer := start(t, stubConfig(t, &stubProtocol{}, h).WithReceiveBufferLimit(limit), h)
+		defer closeBoth(t, s, peer)
+
+		const headerSize = 4
+		initial := receive(t, peer, h, small)
+		grown := receive(t, peer, h, big) // Big message is received in full.
+		require.Greater(t, grown, initial)
+		// The big buffer is not kept, a new one is allocated for the next message.
+		assert.Equal(t, initial, receive(t, peer, h, small))
+		// And once again.
+		receive(t, peer, h, big)
+		assert.Less(t, receive(t, peer, h, medium), grown)
+
+		// The buffer of the message of exactly the limit size is kept.
+		kept := receive(t, peer, h, limit-headerSize)
+		assert.Equal(t, kept, receive(t, peer, h, small))
+		// One byte more and it is not.
+		receive(t, peer, h, limit-headerSize+1)
+		assert.Equal(t, initial, receive(t, peer, h, small))
+	})
+
+	t.Run("buffer is reused within the limit", func(t *testing.T) {
+		h := newBufferCapHandler()
+		s, peer := start(t, stubConfig(t, &stubProtocol{}, h).WithReceiveBufferLimit(limit), h)
+		defer closeBoth(t, s, peer)
+
+		receive(t, peer, h, small)
+		grown := receive(t, peer, h, medium) // The buffer grows to fit the message.
+		for range 3 {
+			assert.Equal(t, grown, receive(t, peer, h, small)) // And stays the same for smaller ones.
+		}
+	})
+
+	t.Run("growing messages within the limit do not release the buffer", func(t *testing.T) {
+		h := newBufferCapHandler()
+		s, peer := start(t, stubConfig(t, &stubProtocol{}, h).WithReceiveBufferLimit(limit), h)
+		defer closeBoth(t, s, peer)
+
+		// The buffer grows by doubling, so its capacity exceeds the limit while all messages fit the limit.
+		// The buffer must be kept anyway, otherwise it would be reallocated for every message.
+		previous := 0
+		for size := limit/2 + 1; size < limit; size += 50 {
+			current := receive(t, peer, h, size)
+			assert.GreaterOrEqual(t, current, previous, "buffer was released after message of size %d", size)
+			previous = current
+		}
+		assert.Greater(t, previous, limit)
+		assert.Equal(t, previous, receive(t, peer, h, small))
+	})
+
+	t.Run("buffer never shrinks without the limit", func(t *testing.T) {
+		h := newBufferCapHandler()
+		s, peer := start(t, stubConfig(t, &stubProtocol{}, h).WithReceiveBufferLimit(0), h)
+		defer closeBoth(t, s, peer)
+
+		receive(t, peer, h, small)
+		grown := receive(t, peer, h, big)
+		for range 3 {
+			assert.Equal(t, grown, receive(t, peer, h, small))
+		}
+	})
+
+	t.Run("default limit keeps megabyte messages", func(t *testing.T) {
+		h := newBufferCapHandler()
+		s, peer := start(t, stubConfig(t, &stubProtocol{}, h), h)
+		defer closeBoth(t, s, peer)
+
+		receive(t, peer, h, small)
+		grown := receive(t, peer, h, 1<<20+512) // About the size of the message with a full block.
+		assert.Equal(t, grown, receive(t, peer, h, small))
+		assert.Greater(t, receive(t, peer, h, 3<<20), 2<<20)
+		assert.Less(t, receive(t, peer, h, small), 1<<20)
+	})
+}
+
+// bufferCapHandler is the recordingHandler that also records the capacity of the receiving buffer of the session
+// at the moment of every OnReceive call. It is used only to observe the effect of the receive buffer limit, which
+// is not visible from outside of the session otherwise.
+type bufferCapHandler struct {
+	*recordingHandler
+	caps chan int
+}
+
+func newBufferCapHandler() *bufferCapHandler {
+	return &bufferCapHandler{recordingHandler: newRecordingHandler(), caps: make(chan int, 16)}
+}
+
+func (h *bufferCapHandler) OnReceive(e networking.EndpointWriter, r io.Reader) {
+	bufCap := -1 // Fails the test if the reader is not the receiving buffer of the session anymore.
+	if buf, ok := r.(*bytes.Buffer); ok {
+		bufCap = buf.Cap()
+	}
+	h.caps <- bufCap
+	h.recordingHandler.OnReceive(e, r)
 }
 
 func TestWriteBeforeHandshake(t *testing.T) {

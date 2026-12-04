@@ -51,6 +51,8 @@ type Session struct {
 	writeTimeout      time.Duration // Timeout of writing a message to the connection.
 	keepAliveInterval time.Duration // Interval between keep-alive messages, used only if keep-alive is enabled.
 	handshakeTimeout  time.Duration // Time given to the other side to send its handshake, zero if disabled.
+	// Maximum size of the message which receiving buffer is kept for the next messages, zero if not limited.
+	receiveBufferLimit int
 
 	logger *slog.Logger
 	tp     *timerPool
@@ -64,7 +66,7 @@ type Session struct {
 
 	// receiveBuffer is used to store the incoming message. It is accessed only by receiveLoop and by OnReceive
 	// handler invoked from it, so no locking is required.
-	receiveBuffer *bytes.Buffer
+	receiveBuffer bytes.Buffer
 
 	sendLock sync.Mutex       // Guards the sendCh.
 	sendCh   chan *sendPacket // sendCh is used to send data to the connection.
@@ -92,20 +94,21 @@ func newSession(ctx context.Context, config Config, conn io.ReadWriteCloser, tp 
 
 	sCtx, cancel := context.WithCancel(ctx)
 	s := &Session{
-		g:                 execution.NewTaskGroup(suppressContextCancellationError),
-		ctx:               sCtx,
-		cancel:            cancel,
-		protocol:          config.protocol,
-		handler:           config.handler,
-		writeTimeout:      config.connectionWriteTimeout,
-		keepAliveInterval: config.keepAliveInterval,
-		handshakeTimeout:  config.handshakeTimeout,
-		tp:                tp,
-		conn:              conn,
-		localAddrPort:     localAddressFromConnOrZero(conn),
-		remoteAddrPort:    remoteAddressFromConnOrZero(conn),
-		bufRead:           bufio.NewReader(conn),
-		sendCh:            make(chan *sendPacket, config.sendQueueSize),
+		g:                  execution.NewTaskGroup(suppressContextCancellationError),
+		ctx:                sCtx,
+		cancel:             cancel,
+		protocol:           config.protocol,
+		handler:            config.handler,
+		writeTimeout:       config.connectionWriteTimeout,
+		keepAliveInterval:  config.keepAliveInterval,
+		handshakeTimeout:   config.handshakeTimeout,
+		receiveBufferLimit: config.receiveBufferLimit,
+		tp:                 tp,
+		conn:               conn,
+		localAddrPort:      localAddressFromConnOrZero(conn),
+		remoteAddrPort:     remoteAddressFromConnOrZero(conn),
+		bufRead:            bufio.NewReader(conn),
+		sendCh:             make(chan *sendPacket, config.sendQueueSize),
 	}
 
 	slogHandler := config.slogHandler
@@ -447,31 +450,35 @@ func (s *Session) readMessage(hdr Header) error {
 }
 
 func (s *Session) readMessagePayload(hdr Header, conn io.Reader) error {
-	// Wrap in a limited reader
-	s.logger.Debug("Reading message payload", "len", hdr.PayloadLength())
-	conn = io.LimitReader(conn, int64(hdr.PayloadLength()))
+	payloadLen := int(hdr.PayloadLength())
+	s.logger.Debug("Reading message payload", "len", payloadLen)
 
-	// Copy into buffer
-	if s.receiveBuffer == nil {
-		// Allocate the receiving buffer just-in-time to fit the full message.
-		s.receiveBuffer = bytes.NewBuffer(make([]byte, 0, hdr.HeaderLength()+hdr.PayloadLength()))
-	}
-	defer s.receiveBuffer.Reset()
-	_, err := hdr.WriteTo(s.receiveBuffer)
+	// Make room for the full message. The buffer is empty here, so it is reused if its capacity is sufficient,
+	// otherwise bytes.Buffer allocates a bigger one.
+	size := int(hdr.HeaderLength()) + payloadLen
+	s.receiveBuffer.Grow(size)
+	// The size of the message is used to decide on releasing the buffer, because the handler may read it out.
+	defer s.releaseReceiveBuffer(size)
+	_, err := hdr.WriteTo(&s.receiveBuffer)
 	if err != nil {
 		s.logger.Error("Failed to write header to receiving buffer", logging.Error(err))
 		return err
 	}
-	n, err := io.Copy(s.receiveBuffer, conn)
+	// Read the payload directly into the spare capacity of the buffer. Reading with io.Copy is not used, because
+	// it always requires additional free space in the buffer, so the buffer of the exact size would be reallocated.
+	s.receiveBuffer.Grow(payloadLen) // Does nothing, unless the header has written more than its declared length.
+	payload := s.receiveBuffer.AvailableBuffer()[:payloadLen]
+	n, err := io.ReadFull(conn, payload)
 	if err != nil {
-		s.logger.Error("Failed to copy payload to receiving buffer", logging.Error(err))
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			// The connection was closed by the other side in the middle of the message.
+			s.logger.Error("Incomplete message payload", "expected", payloadLen, "actual", n)
+			return io.ErrUnexpectedEOF
+		}
+		s.logger.Error("Failed to read payload to receiving buffer", logging.Error(err))
 		return err
 	}
-	if n != int64(hdr.PayloadLength()) {
-		// LimitReader hides EOF, so the connection closed in the middle of the payload is detected by length.
-		s.logger.Error("Incomplete message payload", "expected", hdr.PayloadLength(), "actual", n)
-		return io.ErrUnexpectedEOF
-	}
+	_, _ = s.receiveBuffer.Write(payload) // Appends the bytes that are already in place, never fails.
 	s.logger.Debug("Message payload successfully read", "len", n)
 
 	// The buffer is not modified during the invocation of OnReceive handler, the next message is read after it.
@@ -480,8 +487,24 @@ func (s *Session) readMessagePayload(hdr Header, conn io.Reader) error {
 	if s.logger.Enabled(s.ctx, slog.LevelDebug) {
 		s.logger.Debug("Invoking OnReceive handler", logging.Data(s.receiveBuffer.Bytes()))
 	}
-	s.handler.OnReceive(s, s.receiveBuffer) // Invoke OnReceive handler.
+	s.handler.OnReceive(s, &s.receiveBuffer) // Invoke OnReceive handler.
 	return nil
+}
+
+// releaseReceiveBuffer prepares the receiving buffer for the next message after the message of the given size
+// was handled.
+// The buffer is reused, unless the message was bigger than the limit: in this case the buffer is dropped, so the
+// memory taken by an unusually big message is not held for the rest of the session's life.
+//
+// The decision is made by the size of the message, not by the capacity of the buffer, because bytes.Buffer grows
+// by doubling and its capacity can exceed the limit for a message that fits it. So the capacity of the kept
+// buffer can be up to about twice the limit.
+func (s *Session) releaseReceiveBuffer(messageSize int) {
+	if s.receiveBufferLimit > 0 && messageSize > s.receiveBufferLimit {
+		s.receiveBuffer = bytes.Buffer{}
+		return
+	}
+	s.receiveBuffer.Reset()
 }
 
 // keepaliveLoop is a long-running goroutine that periodically sends a Ping message to keep the connection alive.

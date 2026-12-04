@@ -78,6 +78,11 @@ var (
 	ErrInvalidConfigurationHandshakeTimeout = newError(ErrInvalidConfiguration,
 		"invalid configuration: invalid handshake timeout value")
 
+	// ErrInvalidConfigurationReceiveBufferLimit is used when the configuration has a negative limit of
+	// the receiving buffer.
+	ErrInvalidConfigurationReceiveBufferLimit = newError(ErrInvalidConfiguration,
+		"invalid configuration: invalid receive buffer limit value")
+
 	// ErrEmptyTimerPool is raised on creation of Session with a nil pool.
 	ErrEmptyTimerPool = newError(ErrInvalidConfiguration, "empty timer pool")
 

@@ -10,6 +10,7 @@ const (
 	defaultConnectionWriteTimeout = 15 * time.Second
 	defaultSendQueueSize          = 1
 	defaultHandshakeTimeout       = 30 * time.Second
+	defaultReceiveBufferLimit     = 2 << 20 // 2 MiB, enough to keep the buffer for messages with full blocks.
 )
 
 // Config holds the parameters of a new [Session].
@@ -26,11 +27,12 @@ type Config struct {
 	connectionWriteTimeout time.Duration
 	sendQueueSize          int
 	handshakeTimeout       time.Duration
+	receiveBufferLimit     int
 	attributes             []any
 }
 
-// NewConfig creates a new Config and sets default keepAliveInterval, connectionWriteTimeout, sendQueueSize
-// and handshakeTimeout.
+// NewConfig creates a new Config and sets default keepAliveInterval, connectionWriteTimeout, sendQueueSize,
+// handshakeTimeout and receiveBufferLimit.
 // KeepAlive is enabled by default.
 // Protocol and Handler should be set explicitly.
 func NewConfig() Config {
@@ -40,6 +42,7 @@ func NewConfig() Config {
 		connectionWriteTimeout: defaultConnectionWriteTimeout,
 		sendQueueSize:          defaultSendQueueSize,
 		handshakeTimeout:       defaultHandshakeTimeout,
+		receiveBufferLimit:     defaultReceiveBufferLimit,
 		attributes:             nil,
 	}
 }
@@ -76,6 +79,21 @@ func (c Config) WithWriteTimeout(timeout time.Duration) Config {
 // with [ErrHandshakeTimeout]. Zero disables the timeout, negative values are invalid. The default is 30 seconds.
 func (c Config) WithHandshakeTimeout(timeout time.Duration) Config {
 	c.handshakeTimeout = timeout
+	return c
+}
+
+// WithReceiveBufferLimit sets the maximum size in bytes of the message which receiving buffer is kept by the session
+// for the next messages. The buffer grows to fit the biggest received message and is reused for the next ones.
+// After handling the message bigger than the limit, the buffer is released and a new one is allocated for the next
+// message.
+//
+// The buffer grows by doubling its capacity, so the session can keep up to about twice the limit of memory.
+//
+// The limit does not restrict the size of messages, use [Protocol.IsAcceptableMessage] for that. It should be
+// bigger than the usual big message of the protocol, otherwise the buffer is reallocated for every such message.
+// Zero disables the limit, so the buffer never shrinks, negative values are invalid. The default is 2 MiB.
+func (c Config) WithReceiveBufferLimit(limit int) Config {
+	c.receiveBufferLimit = limit
 	return c
 }
 
@@ -140,6 +158,9 @@ func (c Config) validate() error {
 	}
 	if c.handshakeTimeout < 0 {
 		return ErrInvalidConfigurationHandshakeTimeout
+	}
+	if c.receiveBufferLimit < 0 {
+		return ErrInvalidConfigurationReceiveBufferLimit
 	}
 	return nil
 }
