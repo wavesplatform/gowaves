@@ -83,11 +83,22 @@ var (
 	ErrInvalidConfigurationReceiveBufferLimit = newError(ErrInvalidConfiguration,
 		"invalid configuration: invalid receive buffer limit value")
 
+	// ErrInvalidConfigurationMaxMessageSize is used when the configuration has a negative maximum message size.
+	ErrInvalidConfigurationMaxMessageSize = newError(ErrInvalidConfiguration,
+		"invalid configuration: invalid maximum message size value")
+
+	// ErrNilConnection is raised on creation of Session with a nil connection.
+	ErrNilConnection = newError(ErrInvalidConfiguration, "nil connection")
+
 	// ErrEmptyTimerPool is raised on creation of Session with a nil pool.
 	ErrEmptyTimerPool = newError(ErrInvalidConfiguration, "empty timer pool")
 
 	// ErrUnacceptableHandshake is used when the handshake is not accepted.
 	ErrUnacceptableHandshake = newError(ErrProtocol, "handshake is not accepted")
+
+	// ErrMessageTooLarge is used when the header of an incoming message declares the size bigger than the maximum
+	// message size. The session is closed on this error, because the rest of the stream cannot be trusted.
+	ErrMessageTooLarge = newError(ErrProtocol, "message is too large")
 
 	// ErrKeepAliveProtocolFailure is used when the protocol failed to provide a keep-alive message.
 	ErrKeepAliveProtocolFailure = newError(ErrProtocol, "protocol failed to provide a keep-alive message")

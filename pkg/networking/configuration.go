@@ -10,7 +10,8 @@ const (
 	defaultConnectionWriteTimeout = 15 * time.Second
 	defaultSendQueueSize          = 1
 	defaultHandshakeTimeout       = 30 * time.Second
-	defaultReceiveBufferLimit     = 2 << 20 // 2 MiB, enough to keep the buffer for messages with full blocks.
+	defaultReceiveBufferLimit     = 2 << 20   // 2 MiB, enough to keep the buffer for messages with full blocks.
+	defaultMaxMessageSize         = 100 << 20 // 100 MiB, the same as the limit of package p2p/conn.
 )
 
 // Config holds the parameters of a new [Session].
@@ -28,11 +29,12 @@ type Config struct {
 	sendQueueSize          int
 	handshakeTimeout       time.Duration
 	receiveBufferLimit     int
+	maxMessageSize         int
 	attributes             []any
 }
 
 // NewConfig creates a new Config and sets default keepAliveInterval, connectionWriteTimeout, sendQueueSize,
-// handshakeTimeout and receiveBufferLimit.
+// handshakeTimeout, receiveBufferLimit and maxMessageSize.
 // KeepAlive is enabled by default.
 // Protocol and Handler should be set explicitly.
 func NewConfig() Config {
@@ -43,6 +45,7 @@ func NewConfig() Config {
 		sendQueueSize:          defaultSendQueueSize,
 		handshakeTimeout:       defaultHandshakeTimeout,
 		receiveBufferLimit:     defaultReceiveBufferLimit,
+		maxMessageSize:         defaultMaxMessageSize,
 		attributes:             nil,
 	}
 }
@@ -79,6 +82,18 @@ func (c Config) WithWriteTimeout(timeout time.Duration) Config {
 // with [ErrHandshakeTimeout]. Zero disables the timeout, negative values are invalid. The default is 30 seconds.
 func (c Config) WithHandshakeTimeout(timeout time.Duration) Config {
 	c.handshakeTimeout = timeout
+	return c
+}
+
+// WithMaxMessageSize sets the maximum size in bytes of an incoming message, the header and the payload together,
+// as they are declared by the header of the message. If the header declares a bigger message, nothing is
+// allocated or read for it: the session is closed and [Handler.OnFailure] is called with [ErrMessageTooLarge].
+// The check is made before [Protocol.IsAcceptableMessage], which can apply stricter limits per message type.
+//
+// It protects from the other side that makes the session allocate or discard gigabytes by a single header.
+// Zero disables the limit, negative values are invalid. The default is 100 MiB.
+func (c Config) WithMaxMessageSize(size int) Config {
+	c.maxMessageSize = size
 	return c
 }
 
@@ -161,6 +176,9 @@ func (c Config) validate() error {
 	}
 	if c.receiveBufferLimit < 0 {
 		return ErrInvalidConfigurationReceiveBufferLimit
+	}
+	if c.maxMessageSize < 0 {
+		return ErrInvalidConfigurationMaxMessageSize
 	}
 	return nil
 }

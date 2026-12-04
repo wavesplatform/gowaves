@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -51,6 +52,7 @@ type Session struct {
 	writeTimeout      time.Duration // Timeout of writing a message to the connection.
 	keepAliveInterval time.Duration // Interval between keep-alive messages, used only if keep-alive is enabled.
 	handshakeTimeout  time.Duration // Time given to the other side to send its handshake, zero if disabled.
+	maxMessageSize    int           // Maximum size of an incoming message, header and payload, zero if not limited.
 	// Maximum size of the message which receiving buffer is kept for the next messages, zero if not limited.
 	receiveBufferLimit int
 
@@ -88,6 +90,9 @@ func newSession(ctx context.Context, config Config, conn io.ReadWriteCloser, tp 
 	if err := config.validate(); err != nil {
 		return nil, err
 	}
+	if conn == nil {
+		return nil, ErrNilConnection
+	}
 	if tp == nil {
 		return nil, ErrEmptyTimerPool
 	}
@@ -103,6 +108,7 @@ func newSession(ctx context.Context, config Config, conn io.ReadWriteCloser, tp 
 		keepAliveInterval:  config.keepAliveInterval,
 		handshakeTimeout:   config.handshakeTimeout,
 		receiveBufferLimit: config.receiveBufferLimit,
+		maxMessageSize:     config.maxMessageSize,
 		tp:                 tp,
 		conn:               conn,
 		localAddrPort:      localAddressFromConnOrZero(conn),
@@ -433,6 +439,10 @@ func (s *Session) readMessage(hdr Header) error {
 		s.logger.Error("Failed to read header", logging.Error(err))
 		return err
 	}
+	if err := s.checkMessageSize(hdr); err != nil {
+		s.logger.Error("Unacceptable size of message", logging.Error(err))
+		return err
+	}
 	if !s.protocol.IsAcceptableMessage(s, hdr) {
 		// We have to discard the remaining part of the message.
 		if _, err := io.CopyN(io.Discard, s.bufRead, int64(hdr.PayloadLength())); err != nil {
@@ -445,6 +455,20 @@ func (s *Session) readMessage(hdr Header) error {
 	if err := s.readMessagePayload(hdr, s.bufRead); err != nil {
 		s.logger.Error("Failed to read message", logging.Error(err))
 		return err
+	}
+	return nil
+}
+
+// checkMessageSize checks the size of the message declared by its header before anything is allocated or read
+// for the message.
+func (s *Session) checkMessageSize(hdr Header) error {
+	size := uint64(hdr.HeaderLength()) + uint64(hdr.PayloadLength())
+	limit := uint64(math.MaxInt) // The size is converted to int later, on 32-bit platforms it matters.
+	if s.maxMessageSize > 0 {
+		limit = uint64(s.maxMessageSize)
+	}
+	if size > limit {
+		return fmt.Errorf("%w: declared size %d bytes exceeds the limit of %d bytes", ErrMessageTooLarge, size, limit)
 	}
 	return nil
 }

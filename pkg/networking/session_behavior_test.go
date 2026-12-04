@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,6 +63,9 @@ func TestNewSessionConfigValidation(t *testing.T) {
 		{"negative receive buffer limit",
 			networking.NewConfig().WithProtocol(p).WithHandler(h).WithReceiveBufferLimit(-1),
 			networking.ErrInvalidConfigurationReceiveBufferLimit},
+		{"negative maximum message size",
+			networking.NewConfig().WithProtocol(p).WithHandler(h).WithMaxMessageSize(-1),
+			networking.ErrInvalidConfigurationMaxMessageSize},
 		{"negative send queue size", networking.NewConfig().WithProtocol(p).WithHandler(h).WithSendQueueSize(-1),
 			networking.ErrInvalidConfigurationSendQueueSize},
 	} {
@@ -73,6 +78,14 @@ func TestNewSessionConfigValidation(t *testing.T) {
 			assert.Nil(t, s)
 		})
 	}
+
+	t.Run("nil connection", func(t *testing.T) {
+		conf := networking.NewConfig().WithProtocol(p).WithHandler(h)
+		s, err := networking.NewNetwork().NewSession(t.Context(), nil, conf)
+		require.ErrorIs(t, err, networking.ErrNilConnection)
+		require.ErrorIs(t, err, networking.ErrInvalidConfiguration)
+		assert.Nil(t, s)
+	})
 
 	t.Run("invalid keep-alive interval is ignored if keep-alive disabled", func(t *testing.T) {
 		local, remote := net.Pipe()
@@ -565,6 +578,96 @@ func TestLargeMessageBetweenSmallOnes(t *testing.T) {
 		require.Len(t, ev.data, 4+len(msg))
 		assert.True(t, bytes.Equal(encodeMessage(msg), ev.data))
 	}
+}
+
+func TestMaxMessageSize(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	const (
+		headerSize = 4
+		limit      = 64
+	)
+	// header returns only the header of the message that declares the payload of the given size.
+	header := func(payloadSize uint32) []byte {
+		return binary.BigEndian.AppendUint32(nil, payloadSize)
+	}
+
+	t.Run("message of the maximum size is accepted", func(t *testing.T) {
+		h := newRecordingHandler()
+		s, peer := newPipeSessionWithConfig(t, stubConfig(t, &stubProtocol{}, h).WithMaxMessageSize(limit))
+		defer closeBoth(t, s, peer)
+
+		writeAll(t, peer, []byte("hello"))
+		h.expect(t, evHandshake)
+		msg := encodeMessage(string(bytes.Repeat([]byte{'x'}, limit-headerSize)))
+		require.Len(t, msg, limit)
+		writeAll(t, peer, msg)
+		ev := h.expect(t, evReceive)
+		assert.Equal(t, msg, ev.data)
+	})
+
+	for _, test := range []struct {
+		name        string
+		conf        func(networking.Config) networking.Config
+		payloadSize uint32
+	}{
+		{"one byte over the limit",
+			func(c networking.Config) networking.Config { return c.WithMaxMessageSize(limit) }, limit - headerSize + 1},
+		{"maximum declared size",
+			func(c networking.Config) networking.Config { return c.WithMaxMessageSize(limit) }, math.MaxUint32},
+		{"default limit",
+			func(c networking.Config) networking.Config { return c }, 100<<20 - headerSize + 1},
+		{"default limit and maximum declared size",
+			func(c networking.Config) networking.Config { return c }, math.MaxUint32},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var consulted atomic.Int32
+			p := &stubProtocol{acceptMessage: func(networking.Header) bool { consulted.Add(1); return true }}
+			h := newRecordingHandler()
+			s, peer := newPipeSessionWithConfig(t, test.conf(stubConfig(t, p, h)))
+			defer func() { _ = peer.Close() }()
+
+			writeAll(t, peer, []byte("hello"))
+			h.expect(t, evHandshake)
+			// Only the header is sent: the session must fail without waiting for the payload.
+			writeAll(t, peer, header(test.payloadSize))
+
+			ev := h.expect(t, evFailure)
+			require.ErrorIs(t, ev.err, networking.ErrMessageTooLarge)
+			require.ErrorIs(t, ev.err, networking.ErrProtocol)
+			expectEOF(t, peer) // Session closes the connection by itself.
+			require.ErrorIs(t, s.Close(), networking.ErrMessageTooLarge)
+			assert.Zero(t, consulted.Load(), "protocol must not be asked about too large message")
+			h.expectNoMore(t)
+		})
+	}
+
+	t.Run("message over the default limit is accepted if the limit is disabled", func(t *testing.T) {
+		const payloadSize = 100 << 20 // Header makes it bigger than the default limit.
+		h := newRecordingHandler()
+		conf := stubConfig(t, &stubProtocol{}, h).WithMaxMessageSize(0).WithSlogHandler(slog.DiscardHandler)
+		s, peer := newPipeSessionWithConfig(t, conf)
+		defer closeBoth(t, s, peer)
+
+		writeAll(t, peer, []byte("hello"))
+		h.expect(t, evHandshake)
+		writeAll(t, peer, header(payloadSize))
+		go func() {
+			chunk := make([]byte, 1<<20)
+			for range payloadSize / len(chunk) {
+				if _, err := peer.Write(chunk); err != nil {
+					return
+				}
+			}
+		}()
+		select {
+		case ev := <-h.events:
+			require.Equal(t, evReceive, ev.kind, "unexpected event %+v", ev)
+			assert.Len(t, ev.data, headerSize+payloadSize)
+		case <-time.After(30 * time.Second):
+			require.Fail(t, "big message was not received")
+		}
+	})
 }
 
 func TestReceiveBufferLimit(t *testing.T) {
@@ -1131,10 +1234,18 @@ func keepAliveConfig(
 func newPipeSession(t *testing.T, p networking.Protocol) (*networking.Session, net.Conn, *recordingHandler) {
 	t.Helper()
 	h := newRecordingHandler()
-	local, peer := net.Pipe()
-	s, err := networking.NewNetwork().NewSession(t.Context(), local, stubConfig(t, p, h))
-	require.NoError(t, err)
+	s, peer := newPipeSessionWithConfig(t, stubConfig(t, p, h))
 	return s, peer, h
+}
+
+// newPipeSessionWithConfig creates a session with the given config on one side of net.Pipe and returns the other
+// side as raw connection.
+func newPipeSessionWithConfig(t *testing.T, conf networking.Config) (*networking.Session, net.Conn) {
+	t.Helper()
+	local, peer := net.Pipe()
+	s, err := networking.NewNetwork().NewSession(t.Context(), local, conf)
+	require.NoError(t, err)
+	return s, peer
 }
 
 // closeBoth closes the raw peer side first to release possible blocked writes of the session.
