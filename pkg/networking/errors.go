@@ -115,6 +115,10 @@ var (
 	// ErrHandshakeTimeout indicates that the handshake was not received from the other side in time.
 	ErrHandshakeTimeout = newError(ErrTimeout, "handshake timeout")
 
+	// ErrKeepAliveNoResponse indicates that nothing was received from the other side during the keep-alive interval
+	// after sending a keep-alive message.
+	ErrKeepAliveNoResponse = newError(ErrTimeout, "no response to keep-alive message")
+
 	// ErrKeepAliveTimeout indicates that we failed to send keep-alive message and abandon a keep-alive loop.
 	ErrKeepAliveTimeout = newError(ErrTimeout, "keep-alive loop timeout")
 )

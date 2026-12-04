@@ -170,6 +170,7 @@ func TestErrorCategories(t *testing.T) {
 		{ErrConnectionClosedOnRead, ErrClosed, "connection closed on read"},
 		{ErrConnectionWriteTimeout, ErrTimeout, "connection write timeout"},
 		{ErrHandshakeTimeout, ErrTimeout, "handshake timeout"},
+		{ErrKeepAliveNoResponse, ErrTimeout, "no response to keep-alive message"},
 		{ErrKeepAliveTimeout, ErrTimeout, "keep-alive loop timeout"},
 	} {
 		t.Run(test.msg, func(t *testing.T) {

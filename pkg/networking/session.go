@@ -76,6 +76,10 @@ type Session struct {
 	handshakeState atomic.Int32 // State of the incoming handshake, see handshakePending and others.
 	handshakeTimer *time.Timer  // Closes the session if the handshake is not received in time, nil if disabled.
 
+	created time.Time // The moment of creation of the session, the origin of its monotonic clock.
+	// The moment since which receiveLoop is waiting for data from the connection, zero if it is not waiting.
+	readWaitingSince atomic.Int64
+
 	receiving   atomic.Bool // Indicates that receiveLoop already running.
 	established atomic.Bool // Indicates that incoming Handshake was successfully accepted.
 	draining    atomic.Bool // Indicates that the session is draining, i.e. close is initiated.
@@ -113,8 +117,8 @@ func newSession(ctx context.Context, config Config, conn io.ReadWriteCloser, tp 
 		conn:               conn,
 		localAddrPort:      localAddressFromConnOrZero(conn),
 		remoteAddrPort:     remoteAddressFromConnOrZero(conn),
-		bufRead:            bufio.NewReader(conn),
 		sendCh:             make(chan *sendPacket, config.sendQueueSize),
+		created:            time.Now(),
 	}
 
 	slogHandler := config.slogHandler
@@ -128,6 +132,7 @@ func newSession(ctx context.Context, config Config, conn io.ReadWriteCloser, tp 
 	}
 	attrs := append(sa[:], config.attributes...)
 	s.logger = slog.New(slogHandler).With(attrs...)
+	s.bufRead = bufio.NewReader(activityReader{s: s, r: conn})
 
 	if config.handshakeTimeout > 0 {
 		s.handshakeTimer = time.AfterFunc(config.handshakeTimeout, s.onHandshakeTimeout)
@@ -531,33 +536,79 @@ func (s *Session) releaseReceiveBuffer(messageSize int) {
 	s.receiveBuffer.Reset()
 }
 
-// keepaliveLoop is a long-running goroutine that periodically sends a Ping message to keep the connection alive.
+// keepaliveLoop is a long-running goroutine that periodically sends a Ping message to keep the connection alive
+// and checks that the other side responds to it.
 func (s *Session) keepaliveLoop() error {
 	defer s.drain()
+	var pingSentAt int64 // The moment of sending the previous ping, zero if no ping was sent yet.
 	for {
 		select {
 		case <-s.ctx.Done():
 			return s.ctx.Err()
 		case <-time.After(s.keepAliveInterval):
-			if s.established.Load() {
-				// Get actual Ping message from Protocol.
-				p, pErr := s.protocol.Ping()
-				if pErr != nil {
-					s.logger.Error("Failed to get ping message", logging.Error(pErr))
-					return errors.Join(ErrKeepAliveProtocolFailure, pErr)
-				}
-				if sndErr := s.waitForSend(p); sndErr != nil {
-					if errors.Is(sndErr, ErrSessionShutdown) {
-						return nil // Exit normally on session termination.
-					}
-					s.logger.Error("Failed to send ping message", logging.Error(sndErr))
-					fErr := errors.Join(ErrKeepAliveTimeout, sndErr)
-					s.handler.OnFailure(s, fErr)
-					return fErr
-				}
+			if !s.established.Load() {
+				continue // No pings before the handshake, the handshake timeout works there.
+			}
+			if pingSentAt != 0 && s.receivedNothingSince(pingSentAt) {
+				s.logger.Error("No response to ping message", slog.Duration("interval", s.keepAliveInterval))
+				s.handler.OnFailure(s, ErrKeepAliveNoResponse)
+				return ErrKeepAliveNoResponse
+			}
+			// The moment is taken before sending, so the fastest response is always after it.
+			pingSentAt = s.now()
+			if err := s.sendPing(); err != nil || s.ctx.Err() != nil {
+				return err
 			}
 		}
 	}
+}
+
+// sendPing sends the Ping message provided by the Protocol. It returns nil if the session is shut down.
+func (s *Session) sendPing() error {
+	// Get actual Ping message from Protocol.
+	p, pErr := s.protocol.Ping()
+	if pErr != nil {
+		s.logger.Error("Failed to get ping message", logging.Error(pErr))
+		return errors.Join(ErrKeepAliveProtocolFailure, pErr)
+	}
+	if sndErr := s.waitForSend(p); sndErr != nil {
+		if errors.Is(sndErr, ErrSessionShutdown) {
+			return nil // Exit normally on session termination.
+		}
+		s.logger.Error("Failed to send ping message", logging.Error(sndErr))
+		fErr := errors.Join(ErrKeepAliveTimeout, sndErr)
+		s.handler.OnFailure(s, fErr)
+		return fErr
+	}
+	return nil
+}
+
+// now returns the current moment on the monotonic clock of the session. It is never zero.
+func (s *Session) now() int64 {
+	return int64(time.Since(s.created)) + 1
+}
+
+// receivedNothingSince reports whether the receiving loop is waiting for data from the connection since the given
+// moment or earlier, so not a single byte was received after it.
+//
+// If the loop is not waiting for data at the moment, e.g. it is busy with a slow handler, it reports false:
+// the other side cannot be blamed for the data the session did not try to read.
+func (s *Session) receivedNothingSince(moment int64) bool {
+	waitingSince := s.readWaitingSince.Load()
+	return waitingSince != 0 && waitingSince <= moment
+}
+
+// activityReader wraps the connection to track the moment since which the receiving loop is waiting for data.
+// Every read that returns starts the tracking anew on the next read, so any received data counts as activity.
+type activityReader struct {
+	s *Session
+	r io.Reader
+}
+
+func (a activityReader) Read(p []byte) (int, error) {
+	a.s.readWaitingSince.Store(a.s.now())
+	defer a.s.readWaitingSince.Store(0)
+	return a.r.Read(p)
 }
 
 // sendPacket is used to send data.

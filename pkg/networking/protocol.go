@@ -31,6 +31,7 @@ type Protocol interface {
 	EmptyHeader() Header
 
 	// Ping return the actual ping packet.
+	// The other side is expected to send something in response, see [Config.WithKeepAliveInterval].
 	Ping() ([]byte, error)
 
 	// IsAcceptableHandshake checks the handshake is acceptable.

@@ -979,10 +979,14 @@ func TestKeepAlive(t *testing.T) {
 	h.expect(t, evHandshake)
 
 	start := time.Now()
-	for range 3 {
+	for range 5 {
 		assert.Equal(t, []byte("ping"), readFrame(t, peer))
+		// The other side has to respond to every ping, otherwise the session is closed.
+		writeAll(t, peer, encodeMessage("pong"))
+		ev := h.expect(t, evReceive)
+		assert.Equal(t, encodeMessage("pong"), ev.data)
 	}
-	assert.GreaterOrEqual(t, time.Since(start), 2*interval)
+	assert.GreaterOrEqual(t, time.Since(start), 4*interval)
 
 	// Keep reading pings to let the session close gracefully.
 	drained := make(chan struct{})
@@ -995,6 +999,150 @@ func TestKeepAlive(t *testing.T) {
 	require.NoError(t, peer.Close())
 	h.expect(t, evClose)
 	h.expectNoMore(t)
+}
+
+// TestKeepAliveNoResponse checks that the session is closed if the other side reads keep-alive messages, but
+// sends nothing in response during the keep-alive interval.
+func TestKeepAliveNoResponse(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	const interval = 30 * time.Millisecond
+	p := &stubProtocol{ping: func() ([]byte, error) { return encodeMessage("ping"), nil }}
+	h := newRecordingHandler()
+	local, peer := net.Pipe()
+	s, err := networking.NewNetwork().NewSession(t.Context(), local, keepAliveConfig(t, p, h, interval))
+	require.NoError(t, err)
+	defer func() { _ = peer.Close() }()
+
+	writeAll(t, peer, []byte("hello"))
+	h.expect(t, evHandshake)
+	start := time.Now()
+
+	// The first ping is received, but not answered.
+	assert.Equal(t, []byte("ping"), readFrame(t, peer))
+
+	ev := h.expect(t, evFailure)
+	require.ErrorIs(t, ev.err, networking.ErrKeepAliveNoResponse)
+	require.ErrorIs(t, ev.err, networking.ErrTimeout)
+	// One interval before the ping and one more to wait for the response.
+	assert.GreaterOrEqual(t, time.Since(start), 2*interval)
+
+	expectEOF(t, peer) // No second ping, the session closes the connection by itself.
+	// The receiving loop reports the closing of the connection as well.
+	h.expect(t, evClose)
+	require.ErrorIs(t, s.Close(), networking.ErrKeepAliveNoResponse)
+	h.expectNoMore(t)
+}
+
+// TestKeepAliveAnyDataIsResponse checks that any data received from the other side keeps the session alive,
+// including the messages rejected by the protocol.
+func TestKeepAliveAnyDataIsResponse(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	const (
+		interval = 30 * time.Millisecond
+		pings    = 5
+	)
+	for _, test := range []struct {
+		name     string
+		response string
+		accepted bool
+	}{
+		{"unrelated message", "score", true},
+		{"rejected message", "bad", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p := &stubProtocol{
+				ping:          func() ([]byte, error) { return encodeMessage("ping"), nil },
+				acceptMessage: func(hdr networking.Header) bool { return hdr.PayloadLength() != 3 },
+			}
+			h := newRecordingHandler()
+			local, peer := net.Pipe()
+			s, err := networking.NewNetwork().NewSession(t.Context(), local, keepAliveConfig(t, p, h, interval))
+			require.NoError(t, err)
+
+			writeAll(t, peer, []byte("hello"))
+			h.expect(t, evHandshake)
+			for range pings {
+				assert.Equal(t, []byte("ping"), readFrame(t, peer))
+				writeAll(t, peer, encodeMessage(test.response))
+				if test.accepted {
+					h.expect(t, evReceive)
+				}
+			}
+
+			drained := make(chan struct{})
+			go func() {
+				_, _ = io.Copy(io.Discard, peer)
+				close(drained)
+			}()
+			require.NoError(t, s.Close())
+			<-drained
+			require.NoError(t, peer.Close())
+			h.expect(t, evClose)
+			h.expectNoMore(t)
+		})
+	}
+}
+
+// TestKeepAliveSlowHandler checks that the other side is not blamed for silence while the session itself does not
+// read from the connection, because it is busy with a slow handler.
+func TestKeepAliveSlowHandler(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	const interval = 30 * time.Millisecond
+	p := &stubProtocol{ping: func() ([]byte, error) { return encodeMessage("ping"), nil }}
+	h := &blockingHandler{recordingHandler: newRecordingHandler(), entered: make(chan struct{}),
+		release: make(chan struct{})}
+	local, peer := net.Pipe()
+	s, err := networking.NewNetwork().NewSession(t.Context(), local, keepAliveConfig(t, p, h, interval))
+	require.NoError(t, err)
+
+	writeAll(t, peer, []byte("hello"))
+	h.expect(t, evHandshake)
+	writeAll(t, peer, encodeMessage("slow"))
+	<-h.entered // The handler is processing the message now.
+
+	// Several pings come while the handler is busy. The other side cannot answer them: the session does not read.
+	for range 4 {
+		assert.Equal(t, []byte("ping"), readFrame(t, peer))
+	}
+	close(h.release)
+	h.expect(t, evReceive)
+
+	// The session is alive and continues the usual exchange.
+	for range 3 {
+		assert.Equal(t, []byte("ping"), readFrame(t, peer))
+		writeAll(t, peer, encodeMessage("pong"))
+		h.expect(t, evReceive)
+	}
+
+	drained := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, peer)
+		close(drained)
+	}()
+	require.NoError(t, s.Close())
+	<-drained
+	require.NoError(t, peer.Close())
+	h.expect(t, evClose)
+	h.expectNoMore(t)
+}
+
+// blockingHandler is the recordingHandler that blocks in the first OnReceive call until released.
+type blockingHandler struct {
+	*recordingHandler
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (h *blockingHandler) OnReceive(e networking.EndpointWriter, r io.Reader) {
+	h.once.Do(func() {
+		close(h.entered)
+		<-h.release
+	})
+	h.recordingHandler.OnReceive(e, r)
 }
 
 func TestKeepAliveProtocolFailure(t *testing.T) {

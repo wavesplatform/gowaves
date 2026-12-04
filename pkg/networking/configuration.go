@@ -141,7 +141,8 @@ func (c Config) WithSlogAttributes(attrs ...slog.Attr) Config {
 	return c
 }
 
-// WithKeepAliveDisabled disables sending of keep-alive messages.
+// WithKeepAliveDisabled disables sending of keep-alive messages and, as a consequence, the detection of
+// the silent other side.
 func (c Config) WithKeepAliveDisabled() Config {
 	c.keepAlive = false
 	return c
@@ -149,6 +150,10 @@ func (c Config) WithKeepAliveDisabled() Config {
 
 // WithKeepAliveInterval sets the interval between keep-alive messages. The interval must be positive if
 // keep-alive is enabled.
+//
+// The interval is also the time given to the other side to respond: if nothing is received during the interval
+// after a keep-alive message was sent, the session is closed and [Handler.OnFailure] is called with
+// [ErrKeepAliveNoResponse]. Any received data counts, not only the reply to the keep-alive message itself.
 func (c Config) WithKeepAliveInterval(interval time.Duration) Config {
 	c.keepAliveInterval = interval
 	return c
