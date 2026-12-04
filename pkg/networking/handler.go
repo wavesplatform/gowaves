@@ -26,8 +26,12 @@ type EndpointWriter interface {
 }
 
 // Handler is an interface for handling new messages, handshakes and session close events.
-// All handler functions are called synchronously in goroutines of internal loops, so a slow handler delays
-// the processing of the following messages.
+// All handler functions of a session are called synchronously in the single goroutine of its receiving loop, so
+// they are never called concurrently for the same session, and a slow handler delays the processing of
+// the following messages.
+//
+// The end of a session is reported exactly once: either by OnFailure, if the session was terminated by a failure,
+// or by OnClose otherwise. No other functions are called for the session after that.
 //
 // The [EndpointWriter] passed to every function is everything a handler needs to implement the behavior of a peer:
 // it identifies the session and allows to reply to the other side. A handler is not supposed to keep the [Session]
@@ -54,11 +58,15 @@ type Handler interface {
 	// Called after the protocol rejects the handshake.
 	OnHandshakeFailed(EndpointWriter, Handshake)
 
-	// OnClose is triggered when the session is closed.
-	// Called when the underlying network connection is detected as closed during a read operation.
+	// OnClose is triggered when the session is closed without a failure: the connection was closed by the other
+	// side, the session was closed by [Session.Close] or its context was canceled.
 	OnClose(EndpointWriter)
 
-	// OnFailure is triggered when a session fails due to a network error.
-	// Called when an unexpected error occurs while reading from the connection or sending keep-alive messages.
+	// OnFailure is triggered when the session is terminated by a failure. The failure can be detected by any part
+	// of the session: an error of reading from or writing to the connection, an unacceptable handshake or message,
+	// an expired timeout or a failure of keep-alive. The session closes the connection by itself.
+	//
+	// The same error is returned by [Session.Close]. Errors that happen after the session is terminated, e.g.
+	// the error of a write interrupted by the closing, are not reported.
 	OnFailure(EndpointWriter, error)
 }

@@ -85,6 +85,13 @@ type Session struct {
 	draining    atomic.Bool // Indicates that the session is draining, i.e. close is initiated.
 	closing     atomic.Bool // Indicates that the session is closing.
 
+	// The outcome of the session. The session is terminated by the first event that makes it close: a failure, the
+	// closing of the connection by the other side, Close or the cancellation of the context. Only the failure that
+	// terminated the session is its cause, errors that happen later are consequences of the closing.
+	causeLock  sync.Mutex // Guards the terminated and cause fields.
+	terminated bool       // Indicates that the session is terminated, so the cause cannot change anymore.
+	cause      error      // The failure that terminated the session, nil if it was closed without a failure.
+
 	errLock sync.Mutex // Guards the err field.
 	err     error      // Stores the error encountered during session operation, if any.
 }
@@ -198,26 +205,62 @@ func (s *Session) drain() {
 	}
 }
 
+// fail terminates the session because of the given failure. The failure becomes the cause of the session's end,
+// unless the session is already terminated: in this case the failure is a consequence of the closing and is not
+// reported. The cause is reported to the handler by receiveLoop, see Handler.OnFailure.
+func (s *Session) fail(err error) {
+	s.causeLock.Lock()
+	if !s.terminated {
+		s.terminated = true
+		s.cause = err
+	}
+	s.causeLock.Unlock()
+	s.drain()
+}
+
+// terminate terminates the session without a failure: the connection was closed by the other side, the session
+// is closed by Close or its context is canceled. It does nothing if the session is already terminated.
+func (s *Session) terminate() {
+	s.causeLock.Lock()
+	s.terminated = true
+	s.causeLock.Unlock()
+	s.drain()
+}
+
+// failure returns the failure that terminated the session, nil if there is no such failure.
+func (s *Session) failure() error {
+	s.causeLock.Lock()
+	defer s.causeLock.Unlock()
+	return s.cause
+}
+
 // onHandshakeTimeout is called by the handshake timer. It closes the connection to interrupt the blocked read of
 // the handshake, so it works with connections that do not support deadlines.
 func (s *Session) onHandshakeTimeout() {
 	if s.handshakeState.CompareAndSwap(handshakePending, handshakeTimedOut) {
 		s.logger.Debug("Handshake timeout expired", slog.Duration("timeout", s.handshakeTimeout))
-		s.drain()
+		s.fail(ErrHandshakeTimeout)
 	}
 }
 
 // Close is used to close the session. It is safe to call Close multiple times from different goroutines,
 // subsequent calls do nothing.
+//
+// Close returns the failure that terminated the session, the same that was passed to [Handler.OnFailure], if any.
+// Otherwise, it returns the first error of the internal loops, if any: such error is a consequence of the closing,
+// e.g. the error of the interrupted write. In both cases the error of closing the underlying connection is joined.
 func (s *Session) Close() error {
 	s.errLock.Lock()
 	defer s.errLock.Unlock()
 	if s.closing.CompareAndSwap(false, true) {
 		s.logger.Debug("Closing session")
-		s.drain() // Close the underlying connection and stop the session loops.
+		s.terminate() // Close the underlying connection and stop the session loops.
 		s.logger.Debug("Waiting for loops to finish")
-		tgErr := s.g.Wait()                   // Wait for loops to finish.
-		s.err = errors.Join(tgErr, s.connErr) // Combine loops finalization errors with connection close error.
+		err := s.g.Wait() // Wait for loops to finish.
+		if cause := s.failure(); cause != nil {
+			err = cause // The failure that terminated the session is more informative than its consequences.
+		}
+		s.err = errors.Join(err, s.connErr) // Combine it with connection close error.
 		if s.err != nil {
 			s.logger.Warn("Session closed with errors", logging.Error(s.err))
 		} else {
@@ -296,7 +339,7 @@ func (s *Session) sendResult(err error, ok bool) error {
 // sendLoop is a long-running goroutine that sends data to the connection.
 func (s *Session) sendLoop() error {
 	var dataBuf bytes.Buffer
-	defer s.drain()
+	defer s.terminate()
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -306,7 +349,12 @@ func (s *Session) sendLoop() error {
 		case packet := <-s.sendCh:
 			dataBuf.Reset()
 			if err := s.writePacket(packet, &dataBuf); err != nil {
-				s.asyncSendErr(packet.err, err)
+				s.asyncSendErr(packet.err, err) // Report to the sender first, then close the session.
+				if isConnectionClosed(err) {
+					s.terminate() // The connection was closed, it is not a failure.
+				} else {
+					s.fail(err)
+				}
 				return err
 			}
 			// No error, close the channel.
@@ -378,16 +426,30 @@ func (s *Session) receiveLoop() error {
 	if !s.receiving.CompareAndSwap(false, true) {
 		return nil // Prevent running multiple receive loops.
 	}
-	defer s.drain()
+	defer s.terminate()
 	for {
-		if err := s.receive(); err != nil {
-			if errors.Is(err, ErrConnectionClosedOnRead) {
-				s.handler.OnClose(s)
-				return nil // Exit normally on connection close.
-			}
-			s.handler.OnFailure(s, err)
-			return err
+		err := s.receive()
+		if err == nil {
+			continue
 		}
+		closed := errors.Is(err, ErrConnectionClosedOnRead)
+		if closed {
+			s.terminate() // The connection was closed, it is not a failure.
+		} else {
+			s.fail(err)
+		}
+		// The receiving loop ends here, and it is the only place where the end of the session is reported to
+		// the handler: once and in the same goroutine as all other calls of the handler. The failure could be
+		// detected by another loop earlier, then the error of reading is only its consequence.
+		if cause := s.failure(); cause != nil {
+			s.handler.OnFailure(s, cause)
+		} else {
+			s.handler.OnClose(s)
+		}
+		if closed {
+			return nil // Exit normally on connection close.
+		}
+		return err
 	}
 }
 
@@ -550,7 +612,7 @@ func (s *Session) releaseReceiveBuffer(messageSize int) {
 // keepaliveLoop is a long-running goroutine that periodically sends a Ping message to keep the connection alive
 // and checks that the other side responds to it.
 func (s *Session) keepaliveLoop() error {
-	defer s.drain()
+	defer s.terminate()
 	var pingSentAt int64 // The moment of sending the previous ping, zero if no ping was sent yet.
 	for {
 		select {
@@ -562,12 +624,13 @@ func (s *Session) keepaliveLoop() error {
 			}
 			if pingSentAt != 0 && s.receivedNothingSince(pingSentAt) {
 				s.logger.Error("No response to ping message", slog.Duration("interval", s.keepAliveInterval))
-				s.handler.OnFailure(s, ErrKeepAliveNoResponse)
+				s.fail(ErrKeepAliveNoResponse)
 				return ErrKeepAliveNoResponse
 			}
 			// The moment is taken before sending, so the fastest response is always after it.
 			pingSentAt = s.now()
-			if err := s.sendPing(); err != nil || s.ctx.Err() != nil {
+			if err := s.sendPing(); err != nil {
+				s.fail(err)
 				return err
 			}
 		}
@@ -587,9 +650,7 @@ func (s *Session) sendPing() error {
 			return nil // Exit normally on session termination.
 		}
 		s.logger.Error("Failed to send ping message", logging.Error(sndErr))
-		fErr := errors.Join(ErrKeepAliveTimeout, sndErr)
-		s.handler.OnFailure(s, fErr)
-		return fErr
+		return errors.Join(ErrKeepAliveTimeout, sndErr)
 	}
 	return nil
 }

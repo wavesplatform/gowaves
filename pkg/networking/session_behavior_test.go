@@ -1028,8 +1028,6 @@ func TestKeepAliveNoResponse(t *testing.T) {
 	assert.GreaterOrEqual(t, time.Since(start), 2*interval)
 
 	expectEOF(t, peer) // No second ping, the session closes the connection by itself.
-	// The receiving loop reports the closing of the connection as well.
-	h.expect(t, evClose)
 	require.ErrorIs(t, s.Close(), networking.ErrKeepAliveNoResponse)
 	h.expectNoMore(t)
 }
@@ -1145,6 +1143,97 @@ func (h *blockingHandler) OnReceive(e networking.EndpointWriter, r io.Reader) {
 	h.recordingHandler.OnReceive(e, r)
 }
 
+// TestFailureIsReportedByReceivingLoop checks that the failure detected by another loop is reported to the handler
+// in the goroutine of the receiving loop: not concurrently with the handler that is in progress, but after it.
+func TestFailureIsReportedByReceivingLoop(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	const interval = 20 * time.Millisecond
+	errPing := errors.New("no ping")
+	p := &stubProtocol{ping: func() ([]byte, error) { return nil, errPing }}
+	h := &blockingHandler{recordingHandler: newRecordingHandler(), entered: make(chan struct{}),
+		release: make(chan struct{})}
+	local, peer := net.Pipe()
+	s, err := networking.NewNetwork().NewSession(t.Context(), local, keepAliveConfig(t, p, h, interval))
+	require.NoError(t, err)
+	defer func() { _ = peer.Close() }()
+
+	writeAll(t, peer, []byte("hello"))
+	h.expect(t, evHandshake)
+	writeAll(t, peer, encodeMessage("slow"))
+	<-h.entered // The handler is processing the message now.
+
+	// The keep-alive loop fails and closes the connection while the handler is busy.
+	expectEOF(t, peer)
+	time.Sleep(3 * interval)
+	h.expectNoMore(t) // Nothing is reported concurrently with the handler in progress.
+
+	close(h.release)
+	h.expect(t, evReceive) // The message is handled first.
+	ev := h.expect(t, evFailure)
+	require.ErrorIs(t, ev.err, networking.ErrKeepAliveProtocolFailure)
+	require.ErrorIs(t, s.Close(), networking.ErrKeepAliveProtocolFailure)
+	h.expectNoMore(t)
+}
+
+// TestWriteFailure checks how the errors of writing to the connection are reported.
+func TestWriteFailure(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	t.Run("failure", func(t *testing.T) {
+		errBoom := errors.New("boom")
+		h := newRecordingHandler()
+		conn := newWriteFailingConn(errBoom)
+		s, err := networking.NewNetwork().NewSession(t.Context(), conn, stubConfig(t, &stubProtocol{}, h))
+		require.NoError(t, err)
+
+		_, err = s.Write(encodeMessage("message"))
+		require.ErrorIs(t, err, errBoom)
+		ev := h.expect(t, evFailure) // The session is terminated and the failure is reported.
+		require.ErrorIs(t, ev.err, errBoom)
+		require.ErrorIs(t, s.Close(), errBoom)
+		h.expectNoMore(t)
+	})
+
+	t.Run("closed connection is not a failure", func(t *testing.T) {
+		// The closing of the connection by the other side can be noticed by the write before the read.
+		h := newRecordingHandler()
+		conn := newWriteFailingConn(&net.OpError{Op: "write", Net: "tcp", Err: net.ErrClosed})
+		s, err := networking.NewNetwork().NewSession(t.Context(), conn, stubConfig(t, &stubProtocol{}, h))
+		require.NoError(t, err)
+
+		_, err = s.Write(encodeMessage("message"))
+		require.ErrorIs(t, err, net.ErrClosed)
+		h.expect(t, evClose)
+		// The error of the write is returned by Close as the consequence of closing, as before.
+		require.ErrorIs(t, s.Close(), net.ErrClosed)
+		h.expectNoMore(t)
+	})
+}
+
+// writeFailingConn fails every write with the given error. Its reads block until the connection is closed.
+type writeFailingConn struct {
+	writeErr error
+	once     sync.Once
+	closed   chan struct{}
+}
+
+func newWriteFailingConn(writeErr error) *writeFailingConn {
+	return &writeFailingConn{writeErr: writeErr, closed: make(chan struct{})}
+}
+
+func (c *writeFailingConn) Read([]byte) (int, error) {
+	<-c.closed
+	return 0, net.ErrClosed
+}
+
+func (c *writeFailingConn) Write([]byte) (int, error) { return 0, c.writeErr }
+
+func (c *writeFailingConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return nil
+}
+
 func TestKeepAliveProtocolFailure(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
@@ -1160,12 +1249,17 @@ func TestKeepAliveProtocolFailure(t *testing.T) {
 	writeAll(t, peer, []byte("hello"))
 	h.expect(t, evHandshake)
 
-	// Session closes the connection by itself after the failure of the keep-alive loop.
+	// The failure of the keep-alive loop is reported to the handler.
+	ev := h.expect(t, evFailure)
+	require.ErrorIs(t, ev.err, networking.ErrKeepAliveProtocolFailure)
+	require.ErrorIs(t, ev.err, errPing)
+	// Session closes the connection by itself.
 	expectEOF(t, peer)
 
 	err = s.Close()
 	require.ErrorIs(t, err, networking.ErrKeepAliveProtocolFailure)
 	require.ErrorIs(t, err, errPing)
+	h.expectNoMore(t)
 }
 
 func TestKeepAliveSendTimeout(t *testing.T) {
@@ -1181,24 +1275,18 @@ func TestKeepAliveSendTimeout(t *testing.T) {
 	writeAll(t, peer, []byte("hello"))
 	h.expect(t, evHandshake)
 
-	// Peer does not read, so the ping is stuck in the connection.
-	// If the write deadline expires first, the session closes the connection and OnClose can be reported by
-	// the receive loop before the keep-alive loop reports the failure.
-	ev := h.expect(t, evFailure, evClose)
-	if ev.kind == evClose {
-		ev = h.expect(t, evFailure)
-	}
-	require.ErrorIs(t, ev.err, networking.ErrKeepAliveTimeout)
+	// Peer does not read, so the ping is stuck in the connection. The failure is detected either by the keep-alive
+	// loop, which gives up waiting, or by the sending loop, which write deadline expires. Whichever is first,
+	// it is the write timeout and it is reported once.
+	ev := h.expect(t, evFailure)
 	require.ErrorIs(t, ev.err, networking.ErrConnectionWriteTimeout)
 
-	// Session is closed with error while the peer is still silent. The error is the keep-alive timeout, the
-	// expired write deadline or the error of the stuck write interrupted by closing the connection, whichever
-	// is reported first.
+	// Session is closed while the peer is still silent, and Close returns the same failure.
 	err = s.Close()
-	require.Error(t, err)
-	assert.True(t, errors.Is(err, networking.ErrKeepAliveTimeout) || errors.Is(err, io.ErrClosedPipe) ||
-		errors.Is(err, networking.ErrConnectionWriteTimeout), err)
+	require.ErrorIs(t, err, networking.ErrConnectionWriteTimeout)
+	assert.Equal(t, errors.Is(ev.err, networking.ErrKeepAliveTimeout), errors.Is(err, networking.ErrKeepAliveTimeout))
 	require.NoError(t, peer.Close())
+	h.expectNoMore(t)
 }
 
 func TestParentContextCancelClosesConnection(t *testing.T) {
@@ -1288,7 +1376,9 @@ func TestWriteDeadline(t *testing.T) {
 	// The message could be written partially, so the session is closed without explicit Close call.
 	// Peer starts reading only after that, otherwise the read could let the stuck write complete in the gap
 	// between the timeout of Write and the deadline of the connection.
-	h.expect(t, evClose)
+	ev := h.expect(t, evFailure) // The failure of writing is reported to the handler.
+	require.ErrorIs(t, ev.err, networking.ErrConnectionWriteTimeout)
+	require.ErrorIs(t, ev.err, os.ErrDeadlineExceeded)
 	expectEOF(t, peer)
 	_, err = s.Write(encodeMessage("late"))
 	require.ErrorIs(t, err, networking.ErrSessionShutdown)
