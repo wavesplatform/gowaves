@@ -601,6 +601,16 @@ func addressPortFromAddr(addr net.Addr) netip.AddrPort {
 	if addr == nil {
 		return netip.AddrPort{} // Return zero AddrPort if address is nil.
 	}
+	if tcpAddr, ok := addr.(*net.TCPAddr); ok {
+		// The usual case, no need to format the address and parse it back.
+		ap := tcpAddr.AddrPort()
+		if !ap.IsValid() {
+			return netip.AddrPort{} // Return zero AddrPort for nil or incomplete TCP address.
+		}
+		// IPv4 address can be stored in IPv6 form, e.g. for connections accepted by a dual-stack listener.
+		// Convert it to plain IPv4, the same way as it is printed by the address itself.
+		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	}
 	ap, err := netip.ParseAddrPort(addr.String())
 	if err != nil {
 		return netip.AddrPort{} // Return zero AddrPort if parsing fails.

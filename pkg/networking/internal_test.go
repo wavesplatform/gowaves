@@ -30,6 +30,15 @@ func TestAddressPortFromAddr(t *testing.T) {
 	}{
 		{"nil", nil, netip.AddrPort{}},
 		{"TCP v4", &net.TCPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 6868}, netip.MustParseAddrPort("10.0.0.1:6868")},
+		{"TCP v4 in 4 bytes", &net.TCPAddr{IP: net.IP{10, 0, 0, 1}, Port: 6868},
+			netip.MustParseAddrPort("10.0.0.1:6868")},
+		{"TCP v4 mapped to v6", &net.TCPAddr{IP: net.ParseIP("::ffff:10.0.0.1"), Port: 6868},
+			netip.MustParseAddrPort("10.0.0.1:6868")},
+		{"TCP v6 loopback", &net.TCPAddr{IP: net.IPv6loopback, Port: 6868}, netip.MustParseAddrPort("[::1]:6868")},
+		{"TCP zero port", &net.TCPAddr{IP: net.IP{10, 0, 0, 1}}, netip.MustParseAddrPort("10.0.0.1:0")},
+		{"TCP nil pointer", (*net.TCPAddr)(nil), netip.AddrPort{}},
+		{"TCP without IP", &net.TCPAddr{Port: 6868}, netip.AddrPort{}},
+		{"TCP with broken IP", &net.TCPAddr{IP: net.IP{1, 2, 3}, Port: 6868}, netip.AddrPort{}},
 		{"TCP v6", &net.TCPAddr{IP: net.ParseIP("2001:db8::1"), Port: 6868},
 			netip.MustParseAddrPort("[2001:db8::1]:6868")},
 		{"TCP v6 with zone", &net.TCPAddr{IP: net.ParseIP("fe80::1"), Port: 1, Zone: "eth0"},
@@ -41,7 +50,16 @@ func TestAddressPortFromAddr(t *testing.T) {
 		{"empty", stringAddr(""), netip.AddrPort{}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			assert.Equal(t, test.expected, addressPortFromAddr(test.addr))
+			actual := addressPortFromAddr(test.addr)
+			assert.Equal(t, test.expected, actual)
+			if test.addr != nil {
+				// The result is always the same as of parsing the string representation of the address.
+				parsed, err := netip.ParseAddrPort(test.addr.String())
+				if err != nil {
+					parsed = netip.AddrPort{}
+				}
+				assert.Equal(t, parsed, actual)
+			}
 		})
 	}
 }
