@@ -26,8 +26,16 @@ type EndpointWriter interface {
 }
 
 // Handler is an interface for handling new messages, handshakes and session close events.
-// All handler functions are called synchronously in goroutines of internal loops.
-// Synchronously calling functions of Session itself inside handlers may lead to deadlocks.
+// All handler functions are called synchronously in goroutines of internal loops, so a slow handler delays
+// the processing of the following messages.
+//
+// The [EndpointWriter] passed to every function is everything a handler needs to implement the behavior of a peer:
+// it identifies the session and allows to reply to the other side. A handler is not supposed to keep the [Session]
+// itself or to call its functions: [Session.Close] waits for the internal loops to finish, so calling it inside
+// a handler is a deadlock.
+//
+// A handler that decides to drop the session, e.g. on an invalid message, should signal the owner of the session,
+// by a channel or other means, and return. The owner closes the session from its own goroutine.
 type Handler interface {
 	// OnReceive is triggered when a new message is received.
 	// The message, including its header, is available for reading from the provided io.Reader.

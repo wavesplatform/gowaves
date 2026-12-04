@@ -17,10 +17,19 @@ func NewMockEnvironment(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *MockEnvironment {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &MockEnvironment{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -391,8 +400,8 @@ func (_c *MockEnvironment_internalPaymentsValidationHeight_Call) Run(run func())
 	return _c
 }
 
-func (_c *MockEnvironment_internalPaymentsValidationHeight_Call) Return(v proto.Height) *MockEnvironment_internalPaymentsValidationHeight_Call {
-	_c.Call.Return(v)
+func (_c *MockEnvironment_internalPaymentsValidationHeight_Call) Return(height proto.Height) *MockEnvironment_internalPaymentsValidationHeight_Call {
+	_c.Call.Return(height)
 	return _c
 }
 
@@ -710,8 +719,8 @@ func (_c *MockEnvironment_paymentsFixAfterHeight_Call) Run(run func()) *MockEnvi
 	return _c
 }
 
-func (_c *MockEnvironment_paymentsFixAfterHeight_Call) Return(v proto.Height) *MockEnvironment_paymentsFixAfterHeight_Call {
-	_c.Call.Return(v)
+func (_c *MockEnvironment_paymentsFixAfterHeight_Call) Return(height proto.Height) *MockEnvironment_paymentsFixAfterHeight_Call {
+	_c.Call.Return(height)
 	return _c
 }
 

@@ -15,10 +15,19 @@ func NewMockFeaturesState(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *MockFeaturesState {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &MockFeaturesState{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -845,8 +854,8 @@ func (_c *MockFeaturesState_isApprovedAtHeight_Call) RunAndReturn(run func(featu
 }
 
 // minimalGeneratingBalanceAtHeight provides a mock function for the type MockFeaturesState
-func (_mock *MockFeaturesState) minimalGeneratingBalanceAtHeight(v proto.Height, v1 uint64) uint64 {
-	ret := _mock.Called(v, v1)
+func (_mock *MockFeaturesState) minimalGeneratingBalanceAtHeight(height proto.Height, v uint64) uint64 {
+	ret := _mock.Called(height, v)
 
 	if len(ret) == 0 {
 		panic("no return value specified for minimalGeneratingBalanceAtHeight")
@@ -854,7 +863,7 @@ func (_mock *MockFeaturesState) minimalGeneratingBalanceAtHeight(v proto.Height,
 
 	var r0 uint64
 	if returnFunc, ok := ret.Get(0).(func(proto.Height, uint64) uint64); ok {
-		r0 = returnFunc(v, v1)
+		r0 = returnFunc(height, v)
 	} else {
 		r0 = ret.Get(0).(uint64)
 	}
@@ -867,13 +876,13 @@ type MockFeaturesState_minimalGeneratingBalanceAtHeight_Call struct {
 }
 
 // minimalGeneratingBalanceAtHeight is a helper method to define mock.On call
-//   - v proto.Height
-//   - v1 uint64
-func (_e *MockFeaturesState_Expecter) minimalGeneratingBalanceAtHeight(v any, v1 any) *MockFeaturesState_minimalGeneratingBalanceAtHeight_Call {
-	return &MockFeaturesState_minimalGeneratingBalanceAtHeight_Call{Call: _e.mock.On("minimalGeneratingBalanceAtHeight", v, v1)}
+//   - height proto.Height
+//   - v uint64
+func (_e *MockFeaturesState_Expecter) minimalGeneratingBalanceAtHeight(height any, v any) *MockFeaturesState_minimalGeneratingBalanceAtHeight_Call {
+	return &MockFeaturesState_minimalGeneratingBalanceAtHeight_Call{Call: _e.mock.On("minimalGeneratingBalanceAtHeight", height, v)}
 }
 
-func (_c *MockFeaturesState_minimalGeneratingBalanceAtHeight_Call) Run(run func(v proto.Height, v1 uint64)) *MockFeaturesState_minimalGeneratingBalanceAtHeight_Call {
+func (_c *MockFeaturesState_minimalGeneratingBalanceAtHeight_Call) Run(run func(height proto.Height, v uint64)) *MockFeaturesState_minimalGeneratingBalanceAtHeight_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 proto.Height
 		if args[0] != nil {
@@ -891,12 +900,12 @@ func (_c *MockFeaturesState_minimalGeneratingBalanceAtHeight_Call) Run(run func(
 	return _c
 }
 
-func (_c *MockFeaturesState_minimalGeneratingBalanceAtHeight_Call) Return(v2 uint64) *MockFeaturesState_minimalGeneratingBalanceAtHeight_Call {
-	_c.Call.Return(v2)
+func (_c *MockFeaturesState_minimalGeneratingBalanceAtHeight_Call) Return(v1 uint64) *MockFeaturesState_minimalGeneratingBalanceAtHeight_Call {
+	_c.Call.Return(v1)
 	return _c
 }
 
-func (_c *MockFeaturesState_minimalGeneratingBalanceAtHeight_Call) RunAndReturn(run func(v proto.Height, v1 uint64) uint64) *MockFeaturesState_minimalGeneratingBalanceAtHeight_Call {
+func (_c *MockFeaturesState_minimalGeneratingBalanceAtHeight_Call) RunAndReturn(run func(height proto.Height, v uint64) uint64) *MockFeaturesState_minimalGeneratingBalanceAtHeight_Call {
 	_c.Call.Return(run)
 	return _c
 }

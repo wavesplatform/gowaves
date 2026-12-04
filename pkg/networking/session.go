@@ -298,51 +298,62 @@ func (s *Session) sendLoop() error {
 	var dataBuf bytes.Buffer
 	defer s.drain()
 	for {
-		dataBuf.Reset()
-
 		select {
 		case <-s.ctx.Done():
 			s.logger.Debug("Exiting connection send loop")
 			return s.ctx.Err()
 
 		case packet := <-s.sendCh:
-			packet.mu.Lock()
-			_, rErr := dataBuf.ReadFrom(packet.r)
-			if rErr != nil {
-				packet.mu.Unlock()
-				s.logger.Error("Failed to copy data into buffer", logging.Error(rErr))
-				s.asyncSendErr(packet.err, rErr)
-				return rErr
+			dataBuf.Reset()
+			if err := s.writePacket(packet, &dataBuf); err != nil {
+				s.asyncSendErr(packet.err, err)
+				return err
 			}
-			packet.mu.Unlock()
-
-			if dataBuf.Len() > 0 {
-				data := dataBuf.Bytes()
-				if s.logger.Enabled(s.ctx, slog.LevelDebug) {
-					s.logger.Debug("Sending data to connection", slog.Int("len", len(data)), logging.Data(data))
-				}
-				written, err := s.writeConnIfNotClosed(data)
-				if err != nil {
-					s.logger.Error("Failed to write data into connection", logging.Error(err))
-					s.asyncSendErr(packet.err, err)
-					return err
-				}
-				if written {
-					s.logger.Debug("Data written into connection")
-				}
-			}
-
 			// No error, close the channel.
 			close(packet.err)
 		}
 	}
 }
 
+// writePacket copies the data of the packet into the given empty buffer and writes it to the connection.
+// The buffer is provided by sendLoop to be reused for all packets.
+func (s *Session) writePacket(packet *sendPacket, dataBuf *bytes.Buffer) error {
+	packet.mu.Lock()
+	_, rErr := dataBuf.ReadFrom(packet.r)
+	packet.mu.Unlock()
+	if rErr != nil {
+		s.logger.Error("Failed to copy data into buffer", logging.Error(rErr))
+		return rErr
+	}
+	if dataBuf.Len() == 0 {
+		return nil // Nothing to write.
+	}
+
+	data := dataBuf.Bytes()
+	if s.logger.Enabled(s.ctx, slog.LevelDebug) {
+		s.logger.Debug("Sending data to connection", slog.Int("len", len(data)), logging.Data(data))
+	}
+	written, err := s.writeConnIfNotClosed(data)
+	if err != nil {
+		s.logger.Error("Failed to write data into connection", logging.Error(err))
+		return err
+	}
+	if written {
+		s.logger.Debug("Data written into connection")
+	}
+	return nil
+}
+
 func (s *Session) writeConnIfNotClosed(b []byte) (bool, error) {
 	// Check if the session is closing or the context is done before writing to the connection
-	// (in case of parent context cancellation).
-	if s.closing.Load() || s.ctx.Err() != nil {
+	// (in case of parent context cancellation). In both cases the write is skipped without an error.
+	if s.closing.Load() {
 		return false, nil
+	}
+	select {
+	case <-s.ctx.Done():
+		return false, nil
+	default:
 	}
 
 	// Only sendLoop writes to the connection, so no locking is required here.
