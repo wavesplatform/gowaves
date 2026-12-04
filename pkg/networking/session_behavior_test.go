@@ -39,7 +39,7 @@ func TestNewSessionConfigValidation(t *testing.T) {
 	h := newRecordingHandler()
 	for _, test := range []struct {
 		name string
-		conf *networking.Config
+		conf networking.Config
 		err  error
 	}{
 		{"no protocol", networking.NewConfig().WithHandler(h),
@@ -79,6 +79,51 @@ func TestNewSessionConfigValidation(t *testing.T) {
 		require.NoError(t, remote.Close())
 		require.NoError(t, s.Close())
 	})
+}
+
+// TestConfigChangesDoNotAffectSession checks that the session is not affected by the changes made to the config
+// after the creation of the session.
+func TestConfigChangesDoNotAffectSession(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	h := newRecordingHandler()
+	other := newRecordingHandler()
+	local, peer := net.Pipe()
+	conf := stubConfig(t, &stubProtocol{}, h)
+	s, err := networking.NewNetwork().NewSession(t.Context(), local, conf)
+	require.NoError(t, err)
+	defer closeBoth(t, s, peer)
+
+	// Results of With methods are assigned back to emulate the reuse of the same variable for the next session.
+	conf = conf.WithHandler(other).
+		WithProtocol(&stubProtocol{acceptHandshake: func(networking.Handshake) bool { return false }}).
+		WithWriteTimeout(time.Nanosecond)
+
+	writeAll(t, peer, []byte("hello"))
+	h.expect(t, evHandshake)
+	writeAll(t, peer, encodeMessage("message"))
+	ev := h.expect(t, evReceive)
+	assert.Equal(t, encodeMessage("message"), ev.data)
+
+	written := make(chan struct{})
+	go func() {
+		defer close(written)
+		_, wErr := s.Write(encodeMessage("reply"))
+		assert.NoError(t, wErr) // The original write timeout is in effect.
+	}()
+	assert.Equal(t, []byte("reply"), readFrame(t, peer))
+	<-written
+	other.expectNoMore(t)
+
+	// The modified config is still usable for another session.
+	local2, peer2 := net.Pipe()
+	s2, err := networking.NewNetwork().NewSession(t.Context(), local2, conf)
+	require.NoError(t, err)
+	writeAll(t, peer2, []byte("hello"))
+	other.expect(t, evHandshakeFailed)
+	other.expect(t, evFailure)
+	_ = peer2.Close()
+	require.ErrorIs(t, s2.Close(), networking.ErrUnacceptableHandshake)
 }
 
 func TestSessionAddresses(t *testing.T) {
@@ -142,6 +187,57 @@ func TestSessionAddresses(t *testing.T) {
 		assert.Equal(t, peer.LocalAddr().String(), s.RemoteAddrPort().String())
 		assert.Equal(t, "tcp", s.RemoteAddr().Network())
 	})
+}
+
+// TestProtocolEndpoint checks that Protocol receives the session as Endpoint with the addresses of the session,
+// and that the endpoints of the same session are equal, so they can be used as a key of per-session state.
+func TestProtocolEndpoint(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	var lc net.ListenConfig
+	l, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = l.Close() }()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, aErr := l.Accept()
+		if aErr != nil {
+			close(accepted)
+			return
+		}
+		accepted <- c
+	}()
+	var d net.Dialer
+	conn, err := d.DialContext(t.Context(), "tcp", l.Addr().String())
+	require.NoError(t, err)
+	peer, ok := <-accepted
+	require.True(t, ok)
+
+	endpoints := make(chan networking.Endpoint, 8)
+	p := &stubProtocol{onEndpoint: func(e networking.Endpoint) { endpoints <- e }}
+	h := newRecordingHandler()
+	s, err := networking.NewNetwork().NewSession(t.Context(), conn, stubConfig(t, p, h))
+	require.NoError(t, err)
+	defer closeBoth(t, s, peer)
+
+	writeAll(t, peer, []byte("hello"))
+	h.expect(t, evHandshake)
+	writeAll(t, peer, encodeMessage("message"))
+	h.expect(t, evReceive)
+
+	onHandshake, onMessage := <-endpoints, <-endpoints
+	for _, e := range []networking.Endpoint{onHandshake, onMessage} {
+		assert.Equal(t, conn.LocalAddr().String(), e.LocalAddr().String())
+		assert.Equal(t, conn.LocalAddr().String(), e.LocalAddrPort().String())
+		assert.Equal(t, conn.RemoteAddr().String(), e.RemoteAddr().String())
+		assert.Equal(t, peer.LocalAddr().String(), e.RemoteAddrPort().String())
+	}
+
+	// The same session is always represented by the same endpoint.
+	assert.True(t, onHandshake == onMessage)
+	state := map[networking.Endpoint]int{onHandshake: 1}
+	state[onMessage]++
+	assert.Equal(t, map[networking.Endpoint]int{networking.Endpoint(s): 2}, state)
 }
 
 func TestUnacceptableHandshake(t *testing.T) {
@@ -879,7 +975,7 @@ func TestCloseWithStuckWrite(t *testing.T) {
 	require.ErrorIs(t, err, networking.ErrSessionShutdown)
 }
 
-func stubConfig(t testing.TB, p networking.Protocol, h networking.Handler) *networking.Config {
+func stubConfig(t testing.TB, p networking.Protocol, h networking.Handler) networking.Config {
 	return networking.NewConfig().
 		WithProtocol(p).
 		WithHandler(h).
@@ -890,7 +986,7 @@ func stubConfig(t testing.TB, p networking.Protocol, h networking.Handler) *netw
 
 func keepAliveConfig(
 	t testing.TB, p networking.Protocol, h networking.Handler, interval time.Duration,
-) *networking.Config {
+) networking.Config {
 	return networking.NewConfig().
 		WithProtocol(p).
 		WithHandler(h).
@@ -955,6 +1051,7 @@ func expectEOF(t *testing.T, conn net.Conn) {
 // stubProtocol is the text protocol with 5 bytes handshake and length-prepended messages.
 // By default, it accepts everything.
 type stubProtocol struct {
+	onEndpoint      func(networking.Endpoint) // Called with the endpoint passed to every validation method.
 	acceptHandshake func(networking.Handshake) bool
 	acceptMessage   func(networking.Header) bool
 	ping            func() ([]byte, error)
@@ -971,11 +1068,17 @@ func (p *stubProtocol) Ping() ([]byte, error) {
 	return p.ping()
 }
 
-func (p *stubProtocol) IsAcceptableHandshake(_ *networking.Session, h networking.Handshake) bool {
+func (p *stubProtocol) IsAcceptableHandshake(e networking.Endpoint, h networking.Handshake) bool {
+	if p.onEndpoint != nil {
+		p.onEndpoint(e)
+	}
 	return p.acceptHandshake == nil || p.acceptHandshake(h)
 }
 
-func (p *stubProtocol) IsAcceptableMessage(_ *networking.Session, h networking.Header) bool {
+func (p *stubProtocol) IsAcceptableMessage(e networking.Endpoint, h networking.Header) bool {
+	if p.onEndpoint != nil {
+		p.onEndpoint(e)
+	}
 	return p.acceptMessage == nil || p.acceptMessage(h)
 }
 

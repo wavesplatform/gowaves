@@ -36,7 +36,7 @@ type NetClient struct {
 	t      testing.TB
 	impl   Implementation
 	n      *networking.Network
-	c      *networking.Config
+	c      networking.Config
 	h      *handler
 	s      *networking.Session
 	tg     *execution.TaskGroup
@@ -282,7 +282,7 @@ func (p *protocol) Ping() ([]byte, error) {
 	return msg.MarshalBinary()
 }
 
-func (p *protocol) IsAcceptableHandshake(_ *networking.Session, h networking.Handshake) bool {
+func (p *protocol) IsAcceptableHandshake(_ networking.Endpoint, h networking.Handshake) bool {
 	hs, ok := h.(*proto.Handshake)
 	if !ok {
 		return false
@@ -306,7 +306,7 @@ func (p *protocol) IsAcceptableHandshake(_ *networking.Session, h networking.Han
 	return true
 }
 
-func (p *protocol) IsAcceptableMessage(_ *networking.Session, h networking.Header) bool {
+func (p *protocol) IsAcceptableMessage(_ networking.Endpoint, h networking.Header) bool {
 	hdr, ok := h.(*proto.Header)
 	if !ok {
 		return false

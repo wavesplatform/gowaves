@@ -33,13 +33,25 @@ const (
 	handshakeAborted               // Session was closed before the handshake was received.
 )
 
+// Session is passed to Protocol as Endpoint and to Handler as EndpointWriter.
+var (
+	_ Endpoint       = (*Session)(nil)
+	_ EndpointWriter = (*Session)(nil)
+)
+
 // Session is used to wrap a reliable ordered connection.
 type Session struct {
 	g      *execution.TaskGroup
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	config *Config
+	// Parameters of the session taken from the Config on creation.
+	protocol          Protocol
+	handler           Handler
+	writeTimeout      time.Duration // Timeout of writing a message to the connection.
+	keepAliveInterval time.Duration // Interval between keep-alive messages, used only if keep-alive is enabled.
+	handshakeTimeout  time.Duration // Time given to the other side to send its handshake, zero if disabled.
+
 	logger *slog.Logger
 	tp     *timerPool
 
@@ -50,8 +62,9 @@ type Session struct {
 	localAddrPort  netip.AddrPort // Connection local address.
 	remoteAddrPort netip.AddrPort // Connection remote address.
 
-	receiveLock   sync.Mutex    // Guards the receiveBuffer.
-	receiveBuffer *bytes.Buffer // receiveBuffer is used to store the incoming data.
+	// receiveBuffer is used to store the incoming message. It is accessed only by receiveLoop and by OnReceive
+	// handler invoked from it, so no locking is required.
+	receiveBuffer *bytes.Buffer
 
 	sendLock sync.Mutex       // Guards the sendCh.
 	sendCh   chan *sendPacket // sendCh is used to send data to the connection.
@@ -69,24 +82,9 @@ type Session struct {
 }
 
 // NewSession is used to construct a new session.
-func newSession(ctx context.Context, config *Config, conn io.ReadWriteCloser, tp *timerPool) (*Session, error) {
-	if config.protocol == nil {
-		return nil, ErrInvalidConfigurationNoProtocol
-	}
-	if config.handler == nil {
-		return nil, ErrInvalidConfigurationNoHandler
-	}
-	if config.keepAlive && config.keepAliveInterval <= 0 {
-		return nil, ErrInvalidConfigurationNoKeepAliveInterval
-	}
-	if config.connectionWriteTimeout <= 0 {
-		return nil, ErrInvalidConfigurationNoWriteTimeout
-	}
-	if config.sendQueueSize < 0 {
-		return nil, ErrInvalidConfigurationSendQueueSize
-	}
-	if config.handshakeTimeout < 0 {
-		return nil, ErrInvalidConfigurationHandshakeTimeout
+func newSession(ctx context.Context, config Config, conn io.ReadWriteCloser, tp *timerPool) (*Session, error) {
+	if err := config.validate(); err != nil {
+		return nil, err
 	}
 	if tp == nil {
 		return nil, ErrEmptyTimerPool
@@ -94,16 +92,20 @@ func newSession(ctx context.Context, config *Config, conn io.ReadWriteCloser, tp
 
 	sCtx, cancel := context.WithCancel(ctx)
 	s := &Session{
-		g:              execution.NewTaskGroup(suppressContextCancellationError),
-		ctx:            sCtx,
-		cancel:         cancel,
-		config:         config,
-		tp:             tp,
-		conn:           conn,
-		localAddrPort:  localAddressFromConnOrZero(conn),
-		remoteAddrPort: remoteAddressFromConnOrZero(conn),
-		bufRead:        bufio.NewReader(conn),
-		sendCh:         make(chan *sendPacket, config.sendQueueSize),
+		g:                 execution.NewTaskGroup(suppressContextCancellationError),
+		ctx:               sCtx,
+		cancel:            cancel,
+		protocol:          config.protocol,
+		handler:           config.handler,
+		writeTimeout:      config.connectionWriteTimeout,
+		keepAliveInterval: config.keepAliveInterval,
+		handshakeTimeout:  config.handshakeTimeout,
+		tp:                tp,
+		conn:              conn,
+		localAddrPort:     localAddressFromConnOrZero(conn),
+		remoteAddrPort:    remoteAddressFromConnOrZero(conn),
+		bufRead:           bufio.NewReader(conn),
+		sendCh:            make(chan *sendPacket, config.sendQueueSize),
 	}
 
 	slogHandler := config.slogHandler
@@ -124,7 +126,7 @@ func newSession(ctx context.Context, config *Config, conn io.ReadWriteCloser, tp
 
 	s.g.Run(s.receiveLoop)
 	s.g.Run(s.sendLoop)
-	if s.config.keepAlive {
+	if config.keepAlive {
 		s.g.Run(s.keepaliveLoop)
 	}
 
@@ -186,7 +188,7 @@ func (s *Session) drain() {
 // the handshake, so it works with connections that do not support deadlines.
 func (s *Session) onHandshakeTimeout() {
 	if s.handshakeState.CompareAndSwap(handshakePending, handshakeTimedOut) {
-		s.logger.Debug("Handshake timeout expired", slog.Duration("timeout", s.config.handshakeTimeout))
+		s.logger.Debug("Handshake timeout expired", slog.Duration("timeout", s.handshakeTimeout))
 		s.drain()
 	}
 }
@@ -231,7 +233,7 @@ func (s *Session) waitForSend(data []byte) error {
 	errCh := make(chan error, 1)
 
 	timer := s.tp.Get()
-	timer.Reset(s.config.connectionWriteTimeout)
+	timer.Reset(s.writeTimeout)
 	defer s.tp.Put(timer)
 
 	if s.logger.Enabled(s.ctx, slog.LevelDebug) {
@@ -333,7 +335,7 @@ func (s *Session) writeConnIfNotClosed(b []byte) (bool, error) {
 	// If the connection supports deadlines, the write is limited by the connection write timeout. Otherwise,
 	// the blocked write is interrupted only by closing the connection.
 	if wd, ok := s.conn.(writeDeadliner); ok {
-		if err := wd.SetWriteDeadline(time.Now().Add(s.config.connectionWriteTimeout)); err != nil {
+		if err := wd.SetWriteDeadline(time.Now().Add(s.writeTimeout)); err != nil {
 			return false, fmt.Errorf("failed to set write deadline: %w", err)
 		}
 	}
@@ -355,10 +357,10 @@ func (s *Session) receiveLoop() error {
 	for {
 		if err := s.receive(); err != nil {
 			if errors.Is(err, ErrConnectionClosedOnRead) {
-				s.config.handler.OnClose(s)
+				s.handler.OnClose(s)
 				return nil // Exit normally on connection close.
 			}
-			s.config.handler.OnFailure(s, err)
+			s.handler.OnFailure(s, err)
 			return err
 		}
 	}
@@ -366,7 +368,7 @@ func (s *Session) receiveLoop() error {
 
 func (s *Session) receive() error {
 	if s.established.Load() {
-		hdr := s.config.protocol.EmptyHeader()
+		hdr := s.protocol.EmptyHeader()
 		return s.readMessage(hdr)
 	}
 	return s.readHandshake()
@@ -375,7 +377,7 @@ func (s *Session) receive() error {
 func (s *Session) readHandshake() error {
 	s.logger.Debug("Reading handshake")
 
-	hs := s.config.protocol.EmptyHandshake()
+	hs := s.protocol.EmptyHandshake()
 	_, err := hs.ReadFrom(s.bufRead)
 	if err != nil {
 		if s.handshakeState.Load() == handshakeTimedOut {
@@ -405,14 +407,14 @@ func (s *Session) readHandshake() error {
 	}
 	s.logger.Debug("Handshake successfully read")
 
-	if !s.config.protocol.IsAcceptableHandshake(s, hs) {
+	if !s.protocol.IsAcceptableHandshake(s, hs) {
 		s.logger.Error("Handshake is not acceptable")
-		s.config.handler.OnHandshakeFailed(s, hs)
+		s.handler.OnHandshakeFailed(s, hs)
 		return ErrUnacceptableHandshake
 	}
 	// Handshake is acceptable, we can switch the session into established state.
 	s.established.Store(true)
-	s.config.handler.OnHandshake(s, hs)
+	s.handler.OnHandshake(s, hs)
 	return nil
 }
 
@@ -428,7 +430,7 @@ func (s *Session) readMessage(hdr Header) error {
 		s.logger.Error("Failed to read header", logging.Error(err))
 		return err
 	}
-	if !s.config.protocol.IsAcceptableMessage(s, hdr) {
+	if !s.protocol.IsAcceptableMessage(s, hdr) {
 		// We have to discard the remaining part of the message.
 		if _, err := io.CopyN(io.Discard, s.bufRead, int64(hdr.PayloadLength())); err != nil {
 			s.logger.Error("Failed to discard message", logging.Error(err))
@@ -450,9 +452,6 @@ func (s *Session) readMessagePayload(hdr Header, conn io.Reader) error {
 	conn = io.LimitReader(conn, int64(hdr.PayloadLength()))
 
 	// Copy into buffer
-	s.receiveLock.Lock()
-	defer s.receiveLock.Unlock()
-
 	if s.receiveBuffer == nil {
 		// Allocate the receiving buffer just-in-time to fit the full message.
 		s.receiveBuffer = bytes.NewBuffer(make([]byte, 0, hdr.HeaderLength()+hdr.PayloadLength()))
@@ -475,13 +474,13 @@ func (s *Session) readMessagePayload(hdr Header, conn io.Reader) error {
 	}
 	s.logger.Debug("Message payload successfully read", "len", n)
 
-	// We lock the buffer from modification on the time of invocation of OnReceive handler.
+	// The buffer is not modified during the invocation of OnReceive handler, the next message is read after it.
 	// The slice of bytes passed into the handler is only valid for the duration of the handler invocation.
 	// So inside the handler better deserialize message or make a copy of the bytes.
 	if s.logger.Enabled(s.ctx, slog.LevelDebug) {
 		s.logger.Debug("Invoking OnReceive handler", logging.Data(s.receiveBuffer.Bytes()))
 	}
-	s.config.handler.OnReceive(s, s.receiveBuffer) // Invoke OnReceive handler.
+	s.handler.OnReceive(s, s.receiveBuffer) // Invoke OnReceive handler.
 	return nil
 }
 
@@ -492,10 +491,10 @@ func (s *Session) keepaliveLoop() error {
 		select {
 		case <-s.ctx.Done():
 			return s.ctx.Err()
-		case <-time.After(s.config.keepAliveInterval):
+		case <-time.After(s.keepAliveInterval):
 			if s.established.Load() {
 				// Get actual Ping message from Protocol.
-				p, pErr := s.config.protocol.Ping()
+				p, pErr := s.protocol.Ping()
 				if pErr != nil {
 					s.logger.Error("Failed to get ping message", logging.Error(pErr))
 					return errors.Join(ErrKeepAliveProtocolFailure, pErr)
@@ -506,7 +505,7 @@ func (s *Session) keepaliveLoop() error {
 					}
 					s.logger.Error("Failed to send ping message", logging.Error(sndErr))
 					fErr := errors.Join(ErrKeepAliveTimeout, sndErr)
-					s.config.handler.OnFailure(s, fErr)
+					s.handler.OnFailure(s, fErr)
 					return fErr
 				}
 			}

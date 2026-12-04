@@ -19,6 +19,10 @@ type Handshake interface {
 // Protocol is the interface for the network protocol implementation.
 // It provides the methods to create the handshake packet, message header, and ping packet.
 // It also provides the methods to validate the handshake and message header packets.
+//
+// Validation methods are called synchronously in the goroutine of the receiving loop of the session and receive
+// the session as a read-only [Endpoint]. They are supposed only to decide, replies to the other side should be
+// sent by [Handler].
 type Protocol interface {
 	// EmptyHandshake returns the empty instance of the handshake packet.
 	EmptyHandshake() Handshake
@@ -30,9 +34,9 @@ type Protocol interface {
 	Ping() ([]byte, error)
 
 	// IsAcceptableHandshake checks the handshake is acceptable.
-	IsAcceptableHandshake(*Session, Handshake) bool
+	IsAcceptableHandshake(Endpoint, Handshake) bool
 
 	// IsAcceptableMessage checks the message is acceptable by examining its header.
 	// If return false, the message will be discarded.
-	IsAcceptableMessage(*Session, Header) bool
+	IsAcceptableMessage(Endpoint, Header) bool
 }

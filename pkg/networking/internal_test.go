@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os"
@@ -43,6 +44,43 @@ func TestAddressPortFromAddr(t *testing.T) {
 			assert.Equal(t, test.expected, addressPortFromAddr(test.addr))
 		})
 	}
+}
+
+func TestConfigIsValue(t *testing.T) {
+	base := NewConfig().WithSlogAttribute(slog.String("base", "attr"))
+
+	t.Run("With methods do not modify the receiver", func(t *testing.T) {
+		original := base
+		derived := base.
+			WithProtocol(NewMockProtocol(t)).
+			WithHandler(NewMockHandler(t)).
+			WithSlogHandler(slog.DiscardHandler).
+			WithWriteTimeout(time.Hour).
+			WithHandshakeTimeout(time.Hour).
+			WithKeepAliveInterval(time.Hour).
+			WithKeepAliveDisabled().
+			WithSendQueueSize(42).
+			WithSlogAttributes(slog.String("derived", "attr"))
+		assert.Equal(t, original, base)
+		assert.NotEqual(t, base, derived)
+		assert.NoError(t, derived.validate())
+		assert.ErrorIs(t, base.validate(), ErrInvalidConfigurationNoProtocol)
+	})
+
+	t.Run("derived configs do not share attributes", func(t *testing.T) {
+		// Derive the intermediate config with spare capacity of attributes to provoke sharing of the backing array.
+		common := base.WithSlogAttributes(slog.String("common", "attr"))
+		common.attributes = append(make([]any, 0, 16), common.attributes...)
+		first := common.WithSlogAttribute(slog.String("session", "first"))
+		second := common.WithSlogAttribute(slog.String("session", "second"))
+
+		assert.Len(t, base.attributes, 1)
+		assert.Len(t, common.attributes, 2)
+		assert.Equal(t, []any{slog.String("base", "attr"), slog.String("common", "attr"),
+			slog.String("session", "first")}, first.attributes)
+		assert.Equal(t, []any{slog.String("base", "attr"), slog.String("common", "attr"),
+			slog.String("session", "second")}, second.attributes)
+	})
 }
 
 func TestNewSessionWithoutTimerPool(t *testing.T) {

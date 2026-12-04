@@ -17,6 +17,6 @@ func NewNetwork() *Network {
 	}
 }
 
-func (n *Network) NewSession(ctx context.Context, conn io.ReadWriteCloser, conf *Config) (*Session, error) {
+func (n *Network) NewSession(ctx context.Context, conn io.ReadWriteCloser, conf Config) (*Session, error) {
 	return newSession(ctx, conf, conn, n.tp)
 }

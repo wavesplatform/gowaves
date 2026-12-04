@@ -458,7 +458,7 @@ func TestCloseParentContext(t *testing.T) {
 
 func testConfig(
 	t testing.TB, p networking.Protocol, h networking.Handler, direction string, timeout time.Duration,
-) *networking.Config {
+) networking.Config {
 	log := slogt.New(t)
 	return networking.NewConfig().
 		WithProtocol(p).
