@@ -312,8 +312,10 @@ func (s *Session) Write(msg []byte) (int, error) {
 // waitForSend waits to send a data, checking for a potential context cancellation.
 // See Write for the description of results.
 func (s *Session) waitForSend(data []byte) error {
-	if s.ctx.Err() != nil {
+	select {
+	case <-s.ctx.Done():
 		return ErrSessionShutdown // Do not even try to send on closed session.
+	default:
 	}
 	// Channel to receive an error from sendLoop goroutine.
 	// This channel is created per send. It will be closed later by sendLoop in case of successful send.
