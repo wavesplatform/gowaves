@@ -38,7 +38,9 @@ type NetClient struct {
 	n      *networking.Network
 	c      networking.Config
 	h      *handler
-	s      *networking.Session
+	// The current session. It is replaced by the watch loop on reconnection, while the test uses it to send
+	// messages, so it is accessed atomically.
+	s      atomic.Pointer[networking.Session]
 	tg     *execution.TaskGroup
 	closed atomic.Bool
 }
@@ -86,12 +88,17 @@ func NewNetClient(
 		n:      n,
 		c:      conf,
 		h:      h,
-		s:      s,
 		tg:     execution.NewTaskGroup(suppressContextCancellationError),
 	}
+	nc.s.Store(s)
 	nc.tg.Run(nc.watch)
 
 	return nc
+}
+
+// session returns the current session of the client.
+func (c *NetClient) session() *networking.Session {
+	return c.s.Load()
 }
 
 func (c *NetClient) SendHandshake() {
@@ -106,38 +113,45 @@ func (c *NetClient) SendHandshake() {
 	buf := bytes.NewBuffer(nil)
 	_, err := handshake.WriteTo(buf)
 	require.NoError(c.t, err,
-		"failed to marshal handshake to %s node at %q", c.impl.String(), c.s.RemoteAddr())
-	_, err = c.s.Write(buf.Bytes())
+		"failed to marshal handshake to %s node at %q", c.impl.String(), c.session().RemoteAddr())
+	_, err = c.session().Write(buf.Bytes())
+	if err != nil && c.ctx.Err() != nil {
+		return // The client is closing, the handshake of the reconnected session is not needed anymore.
+	}
 	require.NoError(c.t, err,
-		"failed to send handshake to %s node at %q", c.impl.String(), c.s.RemoteAddr())
+		"failed to send handshake to %s node at %q", c.impl.String(), c.session().RemoteAddr())
 }
 
 func (c *NetClient) SendMessage(m proto.Message) {
-	_, err := m.WriteTo(c.s)
+	_, err := m.WriteTo(c.session())
 	if err != nil {
 		//TODO: It is possible now to detect if the peer closed the connection during the write.
 		// We can use this to check for expected disconnects, for example,
 		// when we send a malformed transactions to a node.
 		c.t.Logf("[%s] Failed to send message of type %T to %s node at %q: %v",
-			time.Now().Format(time.RFC3339Nano), m, c.impl.String(), c.s.RemoteAddr(), err)
+			time.Now().Format(time.RFC3339Nano), m, c.impl.String(), c.session().RemoteAddr(), err)
 	}
 }
 
 func (c *NetClient) Close() {
 	if c.closed.CompareAndSwap(false, true) {
 		c.t.Logf("[%s] Closing NetClient to %s node at %q",
-			time.Now().Format(time.RFC3339Nano), c.impl.String(), c.s.RemoteAddr())
+			time.Now().Format(time.RFC3339Nano), c.impl.String(), c.session().RemoteAddr())
 		c.cancel()
-		err := c.s.Close()
-		require.NoErrorf(c.t, err, "failed to close session to %s node at %q", c.impl.String(), c.s.RemoteAddr())
-		c.h.close()
+		// The watch loop is stopped first: it uses the channels of the handler and can replace the session by
+		// reconnecting, so after it has finished the session is the last one and nobody reads the channels.
 		c.t.Logf("[%s] Waiting to watch loop to finish", time.Now().Format(time.RFC3339Nano))
 		if wErr := c.tg.Wait(); wErr != nil {
 			c.t.Logf("[%s] Watch loop of NetClient to %s node at %q finished with error: %v",
-				time.Now().Format(time.RFC3339Nano), c.impl.String(), c.s.RemoteAddr(), wErr)
+				time.Now().Format(time.RFC3339Nano), c.impl.String(), c.session().RemoteAddr(), wErr)
 		}
+		// Closing of the session waits for its loops, so the handler is not called after that and its channels
+		// can be closed.
+		err := c.session().Close()
+		require.NoErrorf(c.t, err, "failed to close session to %s node at %q", c.impl.String(), c.session().RemoteAddr())
+		c.h.close()
 		c.t.Logf("[%s] Closed NetClient to %s node at %q",
-			time.Now().Format(time.RFC3339Nano), c.impl.String(), c.s.RemoteAddr())
+			time.Now().Format(time.RFC3339Nano), c.impl.String(), c.session().RemoteAddr())
 	}
 }
 
@@ -233,25 +247,31 @@ func (c *NetClient) watch() error {
 }
 
 func (c *NetClient) reconnect() {
-	c.t.Logf("[%s] Reconnecting to %s node at %q",
-		time.Now().Format(time.RFC3339Nano), c.impl.String(), c.s.RemoteAddr().String())
+	old := c.session()
+	addr := old.RemoteAddr().String()
+	c.t.Logf("[%s] Reconnecting to %s node at %q", time.Now().Format(time.RFC3339Nano), c.impl.String(), addr)
 	if c.closed.Load() {
 		return
 	}
-	if clErr := c.s.Close(); clErr != nil {
+	if clErr := old.Close(); clErr != nil {
 		c.t.Logf("[%s] Failed to close session to %s node at %q: %v",
-			time.Now().Format(time.RFC3339Nano), c.impl.String(), c.s.RemoteAddr().String(), clErr)
+			time.Now().Format(time.RFC3339Nano), c.impl.String(), addr, clErr)
 	}
-	c.t.Logf("[%s] Reconnecting to %q", time.Now().Format(time.RFC3339Nano), c.s.RemoteAddr().String())
-	conn, err := net.Dial("tcp", c.s.RemoteAddr().String())
-	require.NoErrorf(c.t, err, "failed to dial TCP to %s node at %q",
-		c.impl.String(), c.s.RemoteAddr().String())
+	c.t.Logf("[%s] Reconnecting to %q", time.Now().Format(time.RFC3339Nano), addr)
+	var d net.Dialer
+	conn, err := d.DialContext(c.ctx, "tcp", addr)
+	if c.ctx.Err() != nil { // The client is closing, the canceled dial is not a failure.
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return
+	}
+	require.NoErrorf(c.t, err, "failed to dial TCP to %s node at %q", c.impl.String(), addr)
 
 	s, err := c.n.NewSession(c.ctx, conn, c.c)
 	require.NoErrorf(c.t, err, "failed to re-establish the session to %s node", c.impl.String())
-	c.s = s
-	c.t.Logf("[%s] Reconnected to node %s at %q",
-		time.Now().Format(time.RFC3339Nano), c.impl.String(), c.s.RemoteAddr().String())
+	c.s.Store(s)
+	c.t.Logf("[%s] Reconnected to node %s at %q", time.Now().Format(time.RFC3339Nano), c.impl.String(), addr)
 	c.SendHandshake()
 }
 
@@ -321,7 +341,8 @@ type handler struct {
 	peers       []proto.PeerInfo
 	t           testing.TB
 	impl        Implementation
-	queue       []reflect.Type
+	queueLock   sync.Mutex         // Guards the queue: it is filled by the test and consumed by the session.
+	queue       []reflect.Type     // Types of the messages the test is waiting for, in the order of waiting.
 	reconnectCh chan struct{}      // Channel to signal that the session should be reconnected.
 	closeCh     chan struct{}      // Channel to signal that the session should be closed.
 	ch          chan proto.Message // Channel to notify about received messages.
@@ -354,16 +375,22 @@ func (h *handler) OnReceive(s networking.EndpointWriter, r io.Reader) {
 			return
 		}
 	default:
-		if len(h.queue) == 0 { // No messages to wait for.
-			return
-		}
-		et := h.queue[0]
-		if reflect.TypeOf(msg) == et {
+		if h.popExpected(reflect.TypeOf(msg)) {
 			h.t.Logf("Received expected message of type %q", reflect.TypeOf(msg).String())
-			h.queue = h.queue[1:] // Pop the expected type.
 			h.ch <- msg
 		}
 	}
+}
+
+// popExpected removes the given type from the head of the waiting queue and reports whether it was there.
+func (h *handler) popExpected(messageType reflect.Type) bool {
+	h.queueLock.Lock()
+	defer h.queueLock.Unlock()
+	if len(h.queue) == 0 || h.queue[0] != messageType { // No messages to wait for or another one is expected.
+		return false
+	}
+	h.queue = h.queue[1:] // Pop the expected type.
+	return true
 }
 
 func (h *handler) OnHandshake(s networking.EndpointWriter, _ networking.Handshake) {
@@ -408,6 +435,8 @@ func (h *handler) waitFor(messageType reflect.Type) error {
 	if messageType == reflect.TypeFor[proto.GetPeersMessage]() {
 		return errors.New("cannot wait for GetPeersMessage")
 	}
+	h.queueLock.Lock()
+	defer h.queueLock.Unlock()
 	h.queue = append(h.queue, messageType)
 	return nil
 }

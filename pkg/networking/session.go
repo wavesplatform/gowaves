@@ -298,6 +298,10 @@ func (s *Session) Close() error {
 // The session does not retain msg: after Write returns, with any result, msg is never accessed, so the caller
 // is free to reuse it. The caller must not modify msg while Write is in progress.
 func (s *Session) Write(msg []byte) (int, error) {
+	// TODO: Add WriteAsync that returns right after the message is put into the send queue and reports the result
+	//  of sending later. The session has to own the data after such call returns, so either copy the message or
+	//  accept the message as io.Reader/io.WriterTo, e.g. a network message that serializes itself, instead of
+	//  the slice of bytes. The same reader-based form can be added for the synchronous Write.
 	if err := s.waitForSend(msg); err != nil {
 		return 0, err
 	}
@@ -347,6 +351,10 @@ func (s *Session) waitForSend(data []byte) error {
 		}
 		if s.deadliner == nil {
 			// The writing is in progress and nothing limits it, so its result can be unavailable forever.
+			// TODO: The session stays half-alive here: sendLoop is blocked in the write until the other side
+			//  reads or the session is closed, every following Write times out behind it, and the message can
+			//  still be delivered later. Consider making the timeout fatal for such connections too: fail
+			//  the session with ErrConnectionWriteTimeout, closing of the connection interrupts the write.
 			s.logger.Debug("Connection write timeout while writing to connection without deadlines")
 			return ErrConnectionWriteTimeout
 		}
