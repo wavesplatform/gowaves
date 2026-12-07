@@ -6,7 +6,7 @@ require (
 	filippo.io/edwards25519 v1.2.0
 	github.com/beevik/ntp v1.6.0
 	github.com/btcsuite/btcd/btcec/v2 v2.5.1
-	github.com/ccoveille/go-safecast/v2 v2.1.0
+	github.com/ccoveille/go-safecast/v2 v2.1.1
 	github.com/cenkalti/backoff/v4 v4.3.0
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/cloudflare/circl v1.6.5
