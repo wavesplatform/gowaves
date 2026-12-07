@@ -935,9 +935,9 @@ func TestSendQueueSize(t *testing.T) {
 	}
 }
 
-// TestSendQueueDoesNotAcknowledgeUnsentMessages checks that Write does not report success for the message
-// that is still waiting in the queue.
-func TestSendQueueDoesNotAcknowledgeUnsentMessages(t *testing.T) {
+// TestTimedOutWriteIsWithdrawn checks that the message which Write timed out while waiting in the send queue is
+// never sent, and that the data of the caller is not used after Write returns.
+func TestTimedOutWriteIsWithdrawn(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
 	h := newRecordingHandler()
@@ -949,12 +949,198 @@ func TestSendQueueDoesNotAcknowledgeUnsentMessages(t *testing.T) {
 	defer func() { _ = peer.Close(); _ = s.Close() }()
 
 	// Peer does not read: the first message is stuck in the connection, the others are waiting in the queue.
-	for range 3 {
-		n, wErr := s.Write(encodeMessage("stuck"))
+	// All messages are sent from the same buffer that is overwritten right after every Write.
+	buf := make([]byte, 0, 16)
+	for _, msg := range []string{"first", "second", "third"} {
+		buf = append(buf[:0], encodeMessage(msg)...)
+		n, wErr := s.Write(buf)
 		require.ErrorIs(t, wErr, networking.ErrConnectionWriteTimeout)
 		require.ErrorIs(t, wErr, networking.ErrTimeout)
 		assert.Equal(t, 0, n)
+		for i := range buf {
+			buf[i] = 0xFF // The caller is free to reuse the buffer after Write returns.
+		}
 	}
+
+	// Peer starts reading. The first message was already being written, the connection gives no way to stop it,
+	// so it is delivered, and delivered intact. The messages withdrawn from the queue are not.
+	assert.Equal(t, []byte("first"), readFrame(t, peer))
+	written := make(chan struct{})
+	go func() {
+		defer close(written)
+		_, wErr := s.Write(encodeMessage("fourth"))
+		assert.NoError(t, wErr)
+	}()
+	assert.Equal(t, []byte("fourth"), readFrame(t, peer))
+	<-written
+}
+
+// TestWriteWaitsForResultOfWriting checks that Write does not report the timeout for the message that is being
+// written to the connection with deadlines support, but waits for the actual result of the writing.
+func TestWriteWaitsForResultOfWriting(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	const timeout = 50 * time.Millisecond
+
+	t.Run("delivered after timeout of Write", func(t *testing.T) {
+		h := newRecordingHandler()
+		conn := newSlowWriteConn(nil)
+		s, err := networking.NewNetwork().NewSession(t.Context(), conn,
+			stubConfig(t, &stubProtocol{}, h).WithWriteTimeout(timeout))
+		require.NoError(t, err)
+
+		msg := encodeMessage("slow")
+		start := time.Now()
+		go func() {
+			<-conn.writing
+			time.Sleep(3 * timeout) // The writing completes long after the timeout of Write.
+			close(conn.release)
+		}()
+		n, err := s.Write(msg)
+		require.NoError(t, err) // The message is delivered, so it is not a timeout.
+		assert.Equal(t, len(msg), n)
+		assert.GreaterOrEqual(t, time.Since(start), 3*timeout)
+		assert.Equal(t, msg, conn.written())
+
+		require.NoError(t, s.Close())
+		h.expect(t, evClose)
+		h.expectNoMore(t)
+	})
+
+	t.Run("failed after timeout of Write", func(t *testing.T) {
+		errBoom := errors.New("boom")
+		h := newRecordingHandler()
+		conn := newSlowWriteConn(errBoom)
+		s, err := networking.NewNetwork().NewSession(t.Context(), conn,
+			stubConfig(t, &stubProtocol{}, h).WithWriteTimeout(timeout))
+		require.NoError(t, err)
+
+		go func() {
+			<-conn.writing
+			time.Sleep(3 * timeout)
+			close(conn.release)
+		}()
+		_, err = s.Write(encodeMessage("slow"))
+		require.ErrorIs(t, err, errBoom) // The actual error of the writing, not the timeout.
+		assert.NotErrorIs(t, err, networking.ErrConnectionWriteTimeout)
+
+		ev := h.expect(t, evFailure)
+		require.ErrorIs(t, ev.err, errBoom)
+		require.ErrorIs(t, s.Close(), errBoom)
+		h.expectNoMore(t)
+	})
+}
+
+// TestSuccessfulWritesAreDelivered checks that every Write that reported success has actually delivered its
+// message, even if the session is closed concurrently.
+func TestSuccessfulWritesAreDelivered(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	const writers = 8
+	for range 20 {
+		h := newRecordingHandler()
+		local, peer := net.Pipe()
+		conf := stubConfig(t, &stubProtocol{}, h).WithSendQueueSize(4).WithSlogHandler(slog.DiscardHandler)
+		s, err := networking.NewNetwork().NewSession(t.Context(), local, conf)
+		require.NoError(t, err)
+
+		// Peer counts the messages received in full.
+		received := make(chan int, 1)
+		go func() { received <- countFrames(peer) }()
+
+		var succeeded atomic.Int64
+		var wg sync.WaitGroup
+		for range writers {
+			wg.Go(func() {
+				for {
+					if _, wErr := s.Write(encodeMessage("message")); wErr != nil {
+						return
+					}
+					succeeded.Add(1)
+				}
+			})
+		}
+		time.Sleep(2 * time.Millisecond) // Let the writers work for a while.
+		_ = s.Close()
+		wg.Wait()
+		_ = peer.Close()
+
+		assert.LessOrEqual(t, succeeded.Load(), int64(<-received), "successful writes were not delivered")
+	}
+}
+
+// countFrames reads length-prepended messages until the connection is closed and returns the number of
+// messages received in full.
+func countFrames(conn io.Reader) int {
+	count := 0
+	hdr := make([]byte, 4)
+	for {
+		if _, err := io.ReadFull(conn, hdr); err != nil {
+			return count
+		}
+		payload := make([]byte, binary.BigEndian.Uint32(hdr))
+		if _, err := io.ReadFull(conn, payload); err != nil {
+			return count
+		}
+		count++
+	}
+}
+
+// slowWriteConn is the connection with deadlines support which Write blocks until released and then returns
+// the given error. Its reads block until the connection is closed.
+type slowWriteConn struct {
+	writeErr error
+	writing  chan struct{} // Closed when the first Write is called.
+	release  chan struct{} // Close it to let the writes complete.
+	closed   chan struct{}
+
+	mu   sync.Mutex
+	once sync.Once
+	data []byte
+}
+
+func newSlowWriteConn(writeErr error) *slowWriteConn {
+	return &slowWriteConn{writeErr: writeErr, writing: make(chan struct{}), release: make(chan struct{}),
+		closed: make(chan struct{})}
+}
+
+func (c *slowWriteConn) Read([]byte) (int, error) {
+	<-c.closed
+	return 0, net.ErrClosed
+}
+
+func (c *slowWriteConn) Write(b []byte) (int, error) {
+	c.once.Do(func() { close(c.writing) })
+	select {
+	case <-c.release:
+	case <-c.closed:
+		return 0, net.ErrClosed
+	}
+	if c.writeErr != nil {
+		return 0, c.writeErr
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.data = append(c.data, b...)
+	return len(b), nil
+}
+
+func (c *slowWriteConn) Close() error {
+	select {
+	case <-c.closed:
+	default:
+		close(c.closed)
+	}
+	return nil
+}
+
+// SetWriteDeadline makes the session treat the connection as the one that limits the writing in time.
+func (c *slowWriteConn) SetWriteDeadline(time.Time) error { return nil }
+
+func (c *slowWriteConn) written() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return bytes.Clone(c.data)
 }
 
 func TestKeepAlive(t *testing.T) {

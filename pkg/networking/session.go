@@ -76,6 +76,8 @@ type Session struct {
 	handshakeState atomic.Int32 // State of the incoming handshake, see handshakePending and others.
 	handshakeTimer *time.Timer  // Closes the session if the handshake is not received in time, nil if disabled.
 
+	deadliner writeDeadliner // The connection as writeDeadliner, nil if it does not support write deadlines.
+
 	created time.Time // The moment of creation of the session, the origin of its monotonic clock.
 	// The moment since which receiveLoop is waiting for data from the connection, zero if it is not waiting.
 	readWaitingSince atomic.Int64
@@ -126,6 +128,9 @@ func newSession(ctx context.Context, config Config, conn io.ReadWriteCloser, tp 
 		remoteAddrPort:     remoteAddressFromConnOrZero(conn),
 		sendCh:             make(chan *sendPacket, config.sendQueueSize),
 		created:            time.Now(),
+	}
+	if wd, ok := conn.(writeDeadliner); ok {
+		s.deadliner = wd
 	}
 
 	slogHandler := config.slogHandler
@@ -270,7 +275,23 @@ func (s *Session) Close() error {
 	return s.err
 }
 
-// Write is used to write to the session. It is safe to call Write and/or Close concurrently.
+// Write is used to write a message to the session. It is safe to call Write and/or Close concurrently.
+//
+// Write returns after the message is written to the connection or it is known that it will not be:
+//   - nil error means that the whole message was passed to the connection.
+//   - [ErrConnectionWriteTimeout] means that the message was not sent in time. If the message was still waiting
+//     for its turn, it is withdrawn and will never be sent. If the writing was already in progress and failed,
+//     the session is closed, because the message could be written partially.
+//   - [ErrSessionShutdown] means that the session was closed before the message was written.
+//   - Any other error is the error of the connection, the session is closed in this case.
+//
+// The timeout is counted from the call. If the writing to the connection has started just before the timeout,
+// Write waits for its result, so the call can take up to twice the write timeout. The exception is a connection
+// that does not support write deadlines: the writing to such connection cannot be limited in time, so Write
+// returns [ErrConnectionWriteTimeout] on timeout, while the message can still be delivered later.
+//
+// The session does not retain msg: after Write returns, with any result, msg is never accessed, so the caller
+// is free to reuse it. The caller must not modify msg while Write is in progress.
 func (s *Session) Write(msg []byte) (int, error) {
 	s.sendLock.Lock()
 	defer s.sendLock.Unlock()
@@ -283,11 +304,16 @@ func (s *Session) Write(msg []byte) (int, error) {
 }
 
 // waitForSend waits to send a data, checking for a potential context cancellation.
+// See Write for the description of results.
 func (s *Session) waitForSend(data []byte) error {
+	if s.ctx.Err() != nil {
+		return ErrSessionShutdown // Do not even try to send on closed session.
+	}
 	// Channel to receive an error from sendLoop goroutine.
 	// This channel is created per send. It will be closed later by sendLoop in case of successful send.
 	// If we fail to send, the errCh is not closed and will be GCed when the Session is closed.
 	errCh := make(chan error, 1)
+	packet := newSendPacket(data, errCh)
 
 	timer := s.tp.Get()
 	timer.Reset(s.writeTimeout)
@@ -297,7 +323,7 @@ func (s *Session) waitForSend(data []byte) error {
 		s.logger.Debug("Sending data", logging.Data(data))
 	}
 	select {
-	case s.sendCh <- newSendPacket(data, errCh):
+	case s.sendCh <- packet:
 		s.logger.Debug("Data written into send channel")
 	case <-s.ctx.Done():
 		s.logger.Debug("Session shutdown while sending data")
@@ -311,19 +337,43 @@ func (s *Session) waitForSend(data []byte) error {
 	case err, ok := <-errCh:
 		return s.sendResult(err, ok)
 	case <-s.ctx.Done():
-		// The session is shut down by sendLoop right after reporting the failed write, so the result
-		// of the send could be already available, prefer it to the less informative shutdown error.
+		return s.abandonSend(packet, errCh, ErrSessionShutdown)
+	case <-timer.C:
+		if packet.withdraw() {
+			s.logger.Debug("Connection write timeout while waiting in send queue")
+			return ErrConnectionWriteTimeout // The packet will never be sent.
+		}
+		if s.deadliner == nil {
+			// The writing is in progress and nothing limits it, so its result can be unavailable forever.
+			s.logger.Debug("Connection write timeout while writing to connection without deadlines")
+			return ErrConnectionWriteTimeout
+		}
+		// The writing is in progress and it is limited by the deadline of the connection, wait for its actual
+		// result instead of reporting the timeout for the message that is possibly delivered.
 		select {
 		case err, ok := <-errCh:
 			return s.sendResult(err, ok)
-		default:
+		case <-s.ctx.Done():
+			return s.abandonSend(packet, errCh, ErrSessionShutdown)
 		}
-		s.logger.Debug("Session shutdown while waiting send error")
-		return ErrSessionShutdown
-	case <-timer.C:
-		s.logger.Debug("Connection write timeout while waiting send error")
-		return ErrConnectionWriteTimeout
 	}
+}
+
+// abandonSend is called when the sender stops waiting for the result of sending because of the given reason.
+// The result could become available at the same moment, in this case it is preferred to the reason: e.g.
+// the session is shut down by sendLoop right after reporting the failed write, and the error of the write is
+// more informative than the shutdown.
+func (s *Session) abandonSend(packet *sendPacket, errCh <-chan error, reason error) error {
+	// Withdraw the packet if it is still in the queue. Otherwise, it waits until sendLoop finishes copying
+	// the data, so the data of the sender is not accessed after that.
+	packet.withdraw()
+	select {
+	case err, ok := <-errCh:
+		return s.sendResult(err, ok)
+	default:
+	}
+	s.logger.Debug("Stop waiting for result of sending", logging.Error(reason))
+	return reason
 }
 
 // sendResult converts the value received from the error channel of the packet into the result of sending.
@@ -348,8 +398,15 @@ func (s *Session) sendLoop() error {
 
 		case packet := <-s.sendCh:
 			dataBuf.Reset()
-			if err := s.writePacket(packet, &dataBuf); err != nil {
+			err := s.writePacket(packet, &dataBuf)
+			if errors.Is(err, errPacketWithdrawn) {
+				continue // The sender gave up waiting, skip the packet.
+			}
+			if err != nil {
 				s.asyncSendErr(packet.err, err) // Report to the sender first, then close the session.
+				if errors.Is(err, ErrSessionShutdown) {
+					return nil // The session is closing already, nothing was written.
+				}
 				if isConnectionClosed(err) {
 					s.terminate() // The connection was closed, it is not a failure.
 				} else {
@@ -365,10 +422,13 @@ func (s *Session) sendLoop() error {
 
 // writePacket copies the data of the packet into the given empty buffer and writes it to the connection.
 // The buffer is provided by sendLoop to be reused for all packets.
+// It returns errPacketWithdrawn if the sender has withdrawn the packet and ErrSessionShutdown if the packet was not
+// written because the session is closing.
 func (s *Session) writePacket(packet *sendPacket, dataBuf *bytes.Buffer) error {
-	packet.mu.Lock()
-	_, rErr := dataBuf.ReadFrom(packet.r)
-	packet.mu.Unlock()
+	taken, rErr := packet.takeInto(dataBuf)
+	if !taken {
+		return errPacketWithdrawn
+	}
 	if rErr != nil {
 		s.logger.Error("Failed to copy data into buffer", logging.Error(rErr))
 		return rErr
@@ -381,43 +441,44 @@ func (s *Session) writePacket(packet *sendPacket, dataBuf *bytes.Buffer) error {
 	if s.logger.Enabled(s.ctx, slog.LevelDebug) {
 		s.logger.Debug("Sending data to connection", slog.Int("len", len(data)), logging.Data(data))
 	}
-	written, err := s.writeConnIfNotClosed(data)
-	if err != nil {
-		s.logger.Error("Failed to write data into connection", logging.Error(err))
+	if err := s.writeConnIfNotClosed(data); err != nil {
+		if !errors.Is(err, ErrSessionShutdown) {
+			s.logger.Error("Failed to write data into connection", logging.Error(err))
+		}
 		return err
 	}
-	if written {
-		s.logger.Debug("Data written into connection")
-	}
+	s.logger.Debug("Data written into connection")
 	return nil
 }
 
-func (s *Session) writeConnIfNotClosed(b []byte) (bool, error) {
+// writeConnIfNotClosed writes to the connection. It returns ErrSessionShutdown without writing if the session
+// is closing or its context is done, so the sender is not told that the data was sent.
+func (s *Session) writeConnIfNotClosed(b []byte) error {
 	// Check if the session is closing or the context is done before writing to the connection
-	// (in case of parent context cancellation). In both cases the write is skipped without an error.
+	// (in case of parent context cancellation).
 	if s.closing.Load() {
-		return false, nil
+		return ErrSessionShutdown
 	}
 	select {
 	case <-s.ctx.Done():
-		return false, nil
+		return ErrSessionShutdown
 	default:
 	}
 
 	// Only sendLoop writes to the connection, so no locking is required here.
 	// If the connection supports deadlines, the write is limited by the connection write timeout. Otherwise,
 	// the blocked write is interrupted only by closing the connection.
-	if wd, ok := s.conn.(writeDeadliner); ok {
-		if err := wd.SetWriteDeadline(time.Now().Add(s.writeTimeout)); err != nil {
-			return false, fmt.Errorf("failed to set write deadline: %w", err)
+	if s.deadliner != nil {
+		if err := s.deadliner.SetWriteDeadline(time.Now().Add(s.writeTimeout)); err != nil {
+			return fmt.Errorf("failed to set write deadline: %w", err)
 		}
 	}
 	_, err := s.conn.Write(b)
 	if errors.Is(err, os.ErrDeadlineExceeded) {
 		// The message could be written partially, so the stream is broken and the session has to be closed.
-		return true, errors.Join(ErrConnectionWriteTimeout, err)
+		return errors.Join(ErrConnectionWriteTimeout, err)
 	}
-	return true, err
+	return err
 }
 
 // receiveLoop continues to receive data until a fatal error is encountered or underlying connection is closed.
@@ -683,15 +744,51 @@ func (a activityReader) Read(p []byte) (int, error) {
 	return a.r.Read(p)
 }
 
-// sendPacket is used to send data.
+// errPacketWithdrawn is returned by writePacket for the packet withdrawn by its sender.
+var errPacketWithdrawn = errors.New("packet withdrawn")
+
+// sendPacket is used to pass the data from a sender to sendLoop.
+//
+// The packet refers to the data of the sender, it does not own a copy. The data is copied by sendLoop when
+// it takes the packet from the queue. If the sender stops waiting earlier, it withdraws the packet. Both are
+// done under the lock, so exactly one of them happens, and the data of the sender is never accessed after
+// the sender has returned.
 type sendPacket struct {
-	mu  sync.Mutex // Protects reading from r concurrently with sendLoop consumption.
-	r   io.Reader
-	err chan<- error
+	mu        sync.Mutex // Guards the fields below and the reading from r.
+	r         io.Reader
+	taken     bool // The data was copied by sendLoop, the packet is being sent or already sent.
+	withdrawn bool // The sender gave up waiting before the packet was taken, it must not be sent.
+	err       chan<- error
 }
 
 func newSendPacket(data []byte, ch chan<- error) *sendPacket {
 	return &sendPacket{r: bytes.NewReader(data), err: ch}
+}
+
+// takeInto copies the data of the packet into the buffer, unless the packet was withdrawn by the sender.
+// It reports whether the packet was taken.
+func (p *sendPacket) takeInto(buf *bytes.Buffer) (bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.withdrawn {
+		return false, nil
+	}
+	p.taken = true
+	_, err := buf.ReadFrom(p.r)
+	return true, err
+}
+
+// withdraw is called by the sender that stops waiting for the packet to be sent. It reports whether the packet
+// was withdrawn, so it will never be sent. Otherwise, the packet is already taken by sendLoop. In both cases
+// the data of the sender is not accessed after the return.
+func (p *sendPacket) withdraw() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.taken {
+		return false
+	}
+	p.withdrawn = true
+	return true
 }
 
 // asyncSendErr is used to try an async send of an error.

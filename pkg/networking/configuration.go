@@ -72,6 +72,7 @@ func (c Config) WithSlogHandler(handler slog.Handler) Config {
 // The timeout limits the time [Session.Write] waits for the message to be sent. If the underlying connection
 // supports write deadlines (like [net.Conn]), the timeout also limits every write to the connection. The message
 // could be written partially on such timeout, so the session is closed with [ErrConnectionWriteTimeout].
+// See [Session.Write] for the details.
 func (c Config) WithWriteTimeout(timeout time.Duration) Config {
 	c.connectionWriteTimeout = timeout
 	return c

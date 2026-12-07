@@ -1,6 +1,7 @@
 package networking
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -240,6 +241,62 @@ func TestIsConnectionClosed(t *testing.T) {
 	}
 	t.Run("other errno", func(t *testing.T) {
 		assert.False(t, isConnectionClosed(opError(syscall.EINVAL)))
+	})
+}
+
+// countingConn counts the writes to the connection.
+type countingConn struct {
+	net.Conn
+	writes int
+}
+
+func (c *countingConn) Write(b []byte) (int, error) {
+	c.writes++
+	return len(b), nil
+}
+
+func TestWriteIsNotReportedAsDoneOnClosingSession(t *testing.T) {
+	t.Run("closing", func(t *testing.T) {
+		conn := &countingConn{}
+		s := &Session{ctx: t.Context(), conn: conn, writeTimeout: time.Second}
+		require.NoError(t, s.writeConnIfNotClosed([]byte("data")))
+		assert.Equal(t, 1, conn.writes)
+
+		s.closing.Store(true)
+		require.ErrorIs(t, s.writeConnIfNotClosed([]byte("data")), ErrSessionShutdown)
+		assert.Equal(t, 1, conn.writes) // Nothing was written.
+	})
+
+	t.Run("context is done", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		conn := &countingConn{}
+		s := &Session{ctx: ctx, conn: conn, writeTimeout: time.Second}
+		cancel()
+		require.ErrorIs(t, s.writeConnIfNotClosed([]byte("data")), ErrSessionShutdown)
+		assert.Zero(t, conn.writes)
+	})
+}
+
+func TestSendPacket(t *testing.T) {
+	t.Run("taken packet cannot be withdrawn", func(t *testing.T) {
+		p := newSendPacket([]byte("data"), nil)
+		var buf bytes.Buffer
+		taken, err := p.takeInto(&buf)
+		require.NoError(t, err)
+		assert.True(t, taken)
+		assert.Equal(t, "data", buf.String())
+		assert.False(t, p.withdraw())
+	})
+
+	t.Run("withdrawn packet cannot be taken", func(t *testing.T) {
+		p := newSendPacket([]byte("data"), nil)
+		assert.True(t, p.withdraw())
+		assert.True(t, p.withdraw()) // Withdrawing twice is fine.
+		var buf bytes.Buffer
+		taken, err := p.takeInto(&buf)
+		require.NoError(t, err)
+		assert.False(t, taken)
+		assert.Zero(t, buf.Len())
 	})
 }
 
