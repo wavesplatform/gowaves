@@ -385,8 +385,18 @@ func (h *handler) OnClose(s networking.EndpointWriter) {
 
 func (h *handler) OnFailure(s networking.EndpointWriter, err error) {
 	h.t.Logf("[%s] Connection to %q failed: %v", time.Now().Format(time.RFC3339Nano), s.RemoteAddr(), err)
-	select { // Signal that the session failed and should be closed.
-	case h.closeCh <- struct{}{}:
+	// The failed session is closed by itself and cannot be used anymore, so the client has to reconnect to
+	// continue. The exception is a protocol failure, e.g. an unacceptable handshake: the node will fail the same
+	// way after the reconnection, so the client stops instead of reconnecting in a loop.
+	if errors.Is(err, networking.ErrProtocol) {
+		select { // Signal that the session failed and should be closed.
+		case h.closeCh <- struct{}{}:
+		default:
+		}
+		return
+	}
+	select { // Signal that the session failed and should be reconnected.
+	case h.reconnectCh <- struct{}{}:
 	default:
 	}
 }

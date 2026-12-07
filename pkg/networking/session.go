@@ -70,8 +70,9 @@ type Session struct {
 	// handler invoked from it, so no locking is required.
 	receiveBuffer bytes.Buffer
 
-	sendLock sync.Mutex       // Guards the sendCh.
-	sendCh   chan *sendPacket // sendCh is used to send data to the connection.
+	// sendCh is the queue of packets to be written to the connection by sendLoop. Senders are not serialized by
+	// a lock: every sender waits for the place in the queue with its own timeout.
+	sendCh chan *sendPacket
 
 	handshakeState atomic.Int32 // State of the incoming handshake, see handshakePending and others.
 	handshakeTimer *time.Timer  // Closes the session if the handshake is not received in time, nil if disabled.
@@ -285,17 +286,18 @@ func (s *Session) Close() error {
 //   - [ErrSessionShutdown] means that the session was closed before the message was written.
 //   - Any other error is the error of the connection, the session is closed in this case.
 //
-// The timeout is counted from the call. If the writing to the connection has started just before the timeout,
-// Write waits for its result, so the call can take up to twice the write timeout. The exception is a connection
-// that does not support write deadlines: the writing to such connection cannot be limited in time, so Write
-// returns [ErrConnectionWriteTimeout] on timeout, while the message can still be delivered later.
+// Concurrent calls do not wait for each other: every message takes its place in the send queue, and the messages
+// are written to the connection one by one in the order of the queue.
+//
+// The timeout is counted from the call, including the time spent waiting behind other writers. If the writing
+// to the connection has started just before the timeout, Write waits for its result, so the call can take up to
+// twice the write timeout. The exception is a connection that does not support write deadlines: the writing to
+// such connection cannot be limited in time, so Write returns [ErrConnectionWriteTimeout] on timeout, while
+// the message can still be delivered later.
 //
 // The session does not retain msg: after Write returns, with any result, msg is never accessed, so the caller
 // is free to reuse it. The caller must not modify msg while Write is in progress.
 func (s *Session) Write(msg []byte) (int, error) {
-	s.sendLock.Lock()
-	defer s.sendLock.Unlock()
-
 	if err := s.waitForSend(msg); err != nil {
 		return 0, err
 	}

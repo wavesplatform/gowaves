@@ -935,6 +935,55 @@ func TestSendQueueSize(t *testing.T) {
 	}
 }
 
+// TestConcurrentWritersDoNotWaitForEachOther checks that the write timeout of every writer is counted from its
+// own call: the writers blocked by the stuck connection time out together, not one after another.
+func TestConcurrentWritersDoNotWaitForEachOther(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	const (
+		writers = 10
+		timeout = 100 * time.Millisecond
+	)
+	for _, size := range []int{0, 1, writers} {
+		t.Run(fmt.Sprintf("queue size %d", size), func(t *testing.T) {
+			h := newRecordingHandler()
+			pipe, peer := net.Pipe()
+			local := struct{ io.ReadWriteCloser }{pipe} // Hide deadlines support to keep the session alive on timeout.
+			conf := stubConfig(t, &stubProtocol{}, h).WithSendQueueSize(size).WithWriteTimeout(timeout).
+				WithSlogHandler(slog.DiscardHandler)
+			s, err := networking.NewNetwork().NewSession(t.Context(), local, conf)
+			require.NoError(t, err)
+			defer func() { _ = peer.Close(); _ = s.Close() }()
+
+			// Peer does not read: one message is stuck in the connection, the others wait for their turn.
+			start := time.Now()
+			var wg sync.WaitGroup
+			for w := range writers {
+				wg.Go(func() {
+					_, wErr := s.Write(encodeMessage(fmt.Sprintf("writer-%d", w)))
+					assert.ErrorIs(t, wErr, networking.ErrConnectionWriteTimeout)
+				})
+			}
+			wg.Wait()
+			elapsed := time.Since(start)
+			assert.GreaterOrEqual(t, elapsed, timeout)
+			// Writers waiting for each other would take the timeout multiplied by their number.
+			assert.Less(t, elapsed, writers*timeout/2)
+
+			// Only the message that was being written is delivered, all waiting ones are withdrawn.
+			assert.Contains(t, string(readFrame(t, peer)), "writer-")
+			written := make(chan struct{})
+			go func() {
+				defer close(written)
+				_, wErr := s.Write(encodeMessage("next"))
+				assert.NoError(t, wErr)
+			}()
+			assert.Equal(t, []byte("next"), readFrame(t, peer))
+			<-written
+		})
+	}
+}
+
 // TestTimedOutWriteIsWithdrawn checks that the message which Write timed out while waiting in the send queue is
 // never sent, and that the data of the caller is not used after Write returns.
 func TestTimedOutWriteIsWithdrawn(t *testing.T) {
