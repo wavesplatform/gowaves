@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"runtime/debug"
+	"runtime/metrics"
 	"runtime/pprof"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -68,6 +70,7 @@ type cfg struct {
 	nBlocks                   int
 	verificationGoroutinesNum int
 	writeBufferSize           int
+	blockCacheSize            int
 	buildDataForExtendedAPI   bool
 	buildStateHashes          bool
 	lightNodeMode             bool
@@ -97,6 +100,8 @@ func parseFlags() cfg {
 	flag.IntVar(&c.verificationGoroutinesNum, "verification-goroutines-num", runtime.NumCPU()*2,
 		" Number of goroutines that will be run for verification of transactions/blocks signatures.")
 	flag.IntVar(&c.writeBufferSize, "write-buffer", defaultBufferSize, "Write buffer size in MiB.")
+	flag.IntVar(&c.blockCacheSize, "block-cache", state.DefaultBlockCacheCapacity/MiB,
+		"Size of the cache of the state database blocks in MiB.")
 	flag.BoolVar(&c.buildDataForExtendedAPI, "build-extended-api", false,
 		"Build and store additional data required for extended API in state. "+
 			"WARNING: this slows down the import, use only if you do really need extended API.")
@@ -138,6 +143,7 @@ func (c *cfg) params(maxFDs int) state.StateParams {
 	params.DbParams.OpenFilesCacheCapacity = maxFDs - clearance
 	params.VerificationGoroutinesNum = c.verificationGoroutinesNum
 	params.DbParams.WriteBuffer = c.writeBufferSize * MiB
+	params.DbParams.BlockCacheCapacity = c.blockCacheSize * MiB
 	params.DbParams.DisableBloomFilter = c.disableBloomFilter
 	params.StoreExtendedApiData = c.buildDataForExtendedAPI
 	params.BuildStateHashes = c.buildStateHashes
@@ -165,6 +171,29 @@ func (c *cfg) setupCPUProfile() (func(), error) {
 	}, nil
 }
 
+// logGCSettings reports the garbage collector settings of the run. The importer doesn't change them, so they come
+// from the GOGC and GOMEMLIMIT environment variables or are the defaults of the Go runtime.
+func logGCSettings() {
+	const (
+		gcPercentMetric   = "/gc/gogc:percent"
+		memoryLimitMetric = "/gc/gomemlimit:bytes"
+	)
+	samples := []metrics.Sample{{Name: gcPercentMetric}, {Name: memoryLimitMetric}}
+	metrics.Read(samples)
+	if samples[0].Value.Kind() != metrics.KindUint64 || samples[1].Value.Kind() != metrics.KindUint64 {
+		return // The metrics are not supported by the runtime.
+	}
+	memoryLimit := "off"
+	if limit := samples[1].Value.Uint64(); limit < math.MaxInt64 {
+		memoryLimit = fmt.Sprintf("%d MiB", limit/MiB)
+	}
+	gcPercent := "off"
+	if percent := samples[0].Value.Uint64(); percent <= math.MaxInt32 {
+		gcPercent = strconv.FormatUint(percent, 10)
+	}
+	slog.Info("GC settings", "GOGC", gcPercent, "GOMEMLIMIT", memoryLimit)
+}
+
 func runImporter(ctx context.Context, c *cfg) error {
 	slog.Info("Gowaves Importer", "version", versioning.Version)
 
@@ -185,8 +214,7 @@ func runImporter(ctx context.Context, c *cfg) error {
 		}
 	}()
 
-	// https://godoc.org/github.com/coocood/freecache#NewCache
-	debug.SetGCPercent(20)
+	logGCSettings()
 
 	ss, err := configureBlockchainSettings(c.blockchainType, c.cfgPath)
 	if err != nil {
