@@ -16,10 +16,19 @@ func NewMockHandler(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *MockHandler {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &MockHandler{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -267,10 +276,19 @@ func NewMockHeader(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *MockHeader {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &MockHeader{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -502,10 +520,19 @@ func NewMockProtocol(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *MockProtocol {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &MockProtocol{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -616,16 +643,16 @@ func (_c *MockProtocol_EmptyHeader_Call) RunAndReturn(run func() Header) *MockPr
 }
 
 // IsAcceptableHandshake provides a mock function for the type MockProtocol
-func (_mock *MockProtocol) IsAcceptableHandshake(session *Session, handshake Handshake) bool {
-	ret := _mock.Called(session, handshake)
+func (_mock *MockProtocol) IsAcceptableHandshake(endpoint Endpoint, handshake Handshake) bool {
+	ret := _mock.Called(endpoint, handshake)
 
 	if len(ret) == 0 {
 		panic("no return value specified for IsAcceptableHandshake")
 	}
 
 	var r0 bool
-	if returnFunc, ok := ret.Get(0).(func(*Session, Handshake) bool); ok {
-		r0 = returnFunc(session, handshake)
+	if returnFunc, ok := ret.Get(0).(func(Endpoint, Handshake) bool); ok {
+		r0 = returnFunc(endpoint, handshake)
 	} else {
 		r0 = ret.Get(0).(bool)
 	}
@@ -638,17 +665,17 @@ type MockProtocol_IsAcceptableHandshake_Call struct {
 }
 
 // IsAcceptableHandshake is a helper method to define mock.On call
-//   - session *Session
+//   - endpoint Endpoint
 //   - handshake Handshake
-func (_e *MockProtocol_Expecter) IsAcceptableHandshake(session any, handshake any) *MockProtocol_IsAcceptableHandshake_Call {
-	return &MockProtocol_IsAcceptableHandshake_Call{Call: _e.mock.On("IsAcceptableHandshake", session, handshake)}
+func (_e *MockProtocol_Expecter) IsAcceptableHandshake(endpoint any, handshake any) *MockProtocol_IsAcceptableHandshake_Call {
+	return &MockProtocol_IsAcceptableHandshake_Call{Call: _e.mock.On("IsAcceptableHandshake", endpoint, handshake)}
 }
 
-func (_c *MockProtocol_IsAcceptableHandshake_Call) Run(run func(session *Session, handshake Handshake)) *MockProtocol_IsAcceptableHandshake_Call {
+func (_c *MockProtocol_IsAcceptableHandshake_Call) Run(run func(endpoint Endpoint, handshake Handshake)) *MockProtocol_IsAcceptableHandshake_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		var arg0 *Session
+		var arg0 Endpoint
 		if args[0] != nil {
-			arg0 = args[0].(*Session)
+			arg0 = args[0].(Endpoint)
 		}
 		var arg1 Handshake
 		if args[1] != nil {
@@ -667,22 +694,22 @@ func (_c *MockProtocol_IsAcceptableHandshake_Call) Return(b bool) *MockProtocol_
 	return _c
 }
 
-func (_c *MockProtocol_IsAcceptableHandshake_Call) RunAndReturn(run func(session *Session, handshake Handshake) bool) *MockProtocol_IsAcceptableHandshake_Call {
+func (_c *MockProtocol_IsAcceptableHandshake_Call) RunAndReturn(run func(endpoint Endpoint, handshake Handshake) bool) *MockProtocol_IsAcceptableHandshake_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // IsAcceptableMessage provides a mock function for the type MockProtocol
-func (_mock *MockProtocol) IsAcceptableMessage(session *Session, header Header) bool {
-	ret := _mock.Called(session, header)
+func (_mock *MockProtocol) IsAcceptableMessage(endpoint Endpoint, header Header) bool {
+	ret := _mock.Called(endpoint, header)
 
 	if len(ret) == 0 {
 		panic("no return value specified for IsAcceptableMessage")
 	}
 
 	var r0 bool
-	if returnFunc, ok := ret.Get(0).(func(*Session, Header) bool); ok {
-		r0 = returnFunc(session, header)
+	if returnFunc, ok := ret.Get(0).(func(Endpoint, Header) bool); ok {
+		r0 = returnFunc(endpoint, header)
 	} else {
 		r0 = ret.Get(0).(bool)
 	}
@@ -695,17 +722,17 @@ type MockProtocol_IsAcceptableMessage_Call struct {
 }
 
 // IsAcceptableMessage is a helper method to define mock.On call
-//   - session *Session
+//   - endpoint Endpoint
 //   - header Header
-func (_e *MockProtocol_Expecter) IsAcceptableMessage(session any, header any) *MockProtocol_IsAcceptableMessage_Call {
-	return &MockProtocol_IsAcceptableMessage_Call{Call: _e.mock.On("IsAcceptableMessage", session, header)}
+func (_e *MockProtocol_Expecter) IsAcceptableMessage(endpoint any, header any) *MockProtocol_IsAcceptableMessage_Call {
+	return &MockProtocol_IsAcceptableMessage_Call{Call: _e.mock.On("IsAcceptableMessage", endpoint, header)}
 }
 
-func (_c *MockProtocol_IsAcceptableMessage_Call) Run(run func(session *Session, header Header)) *MockProtocol_IsAcceptableMessage_Call {
+func (_c *MockProtocol_IsAcceptableMessage_Call) Run(run func(endpoint Endpoint, header Header)) *MockProtocol_IsAcceptableMessage_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		var arg0 *Session
+		var arg0 Endpoint
 		if args[0] != nil {
-			arg0 = args[0].(*Session)
+			arg0 = args[0].(Endpoint)
 		}
 		var arg1 Header
 		if args[1] != nil {
@@ -724,7 +751,7 @@ func (_c *MockProtocol_IsAcceptableMessage_Call) Return(b bool) *MockProtocol_Is
 	return _c
 }
 
-func (_c *MockProtocol_IsAcceptableMessage_Call) RunAndReturn(run func(session *Session, header Header) bool) *MockProtocol_IsAcceptableMessage_Call {
+func (_c *MockProtocol_IsAcceptableMessage_Call) RunAndReturn(run func(endpoint Endpoint, header Header) bool) *MockProtocol_IsAcceptableMessage_Call {
 	_c.Call.Return(run)
 	return _c
 }

@@ -17,10 +17,19 @@ func NewMockPeerStorage(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *MockPeerStorage {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &MockPeerStorage{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -240,8 +249,8 @@ func (_c *MockPeerStorage_BlackList_Call) Run(run func(now time.Time)) *MockPeer
 	return _c
 }
 
-func (_c *MockPeerStorage_BlackList_Call) Return(vs []storage.BlackListedPeer) *MockPeerStorage_BlackList_Call {
-	_c.Call.Return(vs)
+func (_c *MockPeerStorage_BlackList_Call) Return(blackListedPeers []storage.BlackListedPeer) *MockPeerStorage_BlackList_Call {
+	_c.Call.Return(blackListedPeers)
 	return _c
 }
 
@@ -1009,8 +1018,8 @@ func (_c *MockPeerStorage_Suspended_Call) Run(run func(now time.Time)) *MockPeer
 	return _c
 }
 
-func (_c *MockPeerStorage_Suspended_Call) Return(vs []storage.SuspendedPeer) *MockPeerStorage_Suspended_Call {
-	_c.Call.Return(vs)
+func (_c *MockPeerStorage_Suspended_Call) Return(suspendedPeers []storage.SuspendedPeer) *MockPeerStorage_Suspended_Call {
+	_c.Call.Return(suspendedPeers)
 	return _c
 }
 
