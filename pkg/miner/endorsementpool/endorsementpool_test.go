@@ -188,7 +188,7 @@ func TestPool_HasUpdateClearedByCommitFinalization(t *testing.T) {
 	addToPool(t, pool, roundEndorsement(t, 1, sk), pk, 100)
 	require.True(t, pool.HasUpdate())
 
-	_, err = pool.FormFinalization()
+	_, err = pool.FormFinalization(1)
 	require.NoError(t, err)
 	assert.True(t, pool.HasUpdate(), "HasUpdate must remain true after FormFinalization alone")
 
@@ -204,7 +204,7 @@ func TestPool_HasUpdateSetAgainByNewAdd(t *testing.T) {
 	sk2, pk2 := newKeyPair(t, "k2")
 
 	addToPool(t, pool, roundEndorsement(t, 1, sk1), pk1, 100)
-	_, err = pool.FormFinalization()
+	_, err = pool.FormFinalization(1)
 	require.NoError(t, err)
 	pool.CommitFinalization()
 	require.False(t, pool.HasUpdate())
@@ -224,7 +224,7 @@ func TestPool_HasUpdateSetByEviction(t *testing.T) {
 	addToPool(t, pool, roundEndorsement(t, 1, sk1), pk1, 10)
 	addToPool(t, pool, roundEndorsement(t, 2, sk2), pk2, 20)
 
-	_, err = pool.FormFinalization()
+	_, err = pool.FormFinalization(1)
 	require.NoError(t, err)
 	pool.CommitFinalization()
 	require.False(t, pool.HasUpdate())
@@ -258,7 +258,7 @@ func TestPool_HasUpdateRemainsAfterFormFinalizationWithoutCommit(t *testing.T) {
 	require.True(t, pool.HasUpdate())
 
 	// Simulate a microblock that was prepared but never applied.
-	_, err = pool.FormFinalization()
+	_, err = pool.FormFinalization(1)
 	require.NoError(t, err)
 	// No CommitFinalization call.
 
@@ -275,7 +275,7 @@ func TestPool_ConflictRemovesGeneratorFromGoodPool(t *testing.T) {
 	require.Equal(t, 1, pool.Len())
 	require.True(t, pool.HasUpdate())
 
-	_, err = pool.FormFinalization()
+	_, err = pool.FormFinalization(1)
 	require.NoError(t, err)
 	pool.CommitFinalization()
 	require.False(t, pool.HasUpdate())
@@ -285,6 +285,16 @@ func TestPool_ConflictRemovesGeneratorFromGoodPool(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, 0, pool.Len())
 	assert.True(t, pool.HasUpdate(), "HasUpdate must be true: snapshot shrank")
+
+	// The next voting holds the conflict only and switches to the round's finalized height.
+	const roundFinalizedHeight proto.Height = 9
+	fv, err := pool.FormFinalization(roundFinalizedHeight)
+	require.NoError(t, err)
+	assert.Equal(t, roundFinalizedHeight, fv.FinalizedBlockHeight)
+	assert.Nil(t, fv.AggregatedEndorsementSignature)
+	assert.Empty(t, fv.EndorserIndexes)
+	assert.Len(t, fv.ConflictEndorsements, 1)
+	assert.NoError(t, fv.Validate())
 }
 
 func TestPool_ConflictGeneratorRejectedOnSubsequentAdd(t *testing.T) {
@@ -318,7 +328,7 @@ func TestPool_FormFinalization_SnapshotIsFullCurrentSet(t *testing.T) {
 	addToPool(t, pool, roundEndorsement(t, 1, sk1), pk1, 100)
 	addToPool(t, pool, roundEndorsement(t, 2, sk2), pk2, 200)
 
-	fv, err := pool.FormFinalization()
+	fv, err := pool.FormFinalization(1)
 	require.NoError(t, err)
 	assert.Len(t, fv.EndorserIndexes, 2)
 	assert.NotNil(t, fv.AggregatedEndorsementSignature)
@@ -335,7 +345,7 @@ func TestPool_FormFinalization_OnlyNewConflictsIncluded(t *testing.T) {
 	// Conflict added before first FormFinalization.
 	pool.AddConflict(roundEndorsement(t, 10, sk))
 
-	fv1, err := pool.FormFinalization()
+	fv1, err := pool.FormFinalization(1)
 	require.NoError(t, err)
 	pool.CommitFinalization()
 	require.Len(t, fv1.ConflictEndorsements, 1, "first call must include the one conflict")
@@ -348,7 +358,7 @@ func TestPool_FormFinalization_OnlyNewConflictsIncluded(t *testing.T) {
 	pool.AddConflict(roundEndorsement(t, 11, sk))
 	require.True(t, pool.HasUpdate())
 
-	fv2, err := pool.FormFinalization()
+	fv2, err := pool.FormFinalization(1)
 	require.NoError(t, err)
 	// Conflicts: only the new one.
 	assert.Len(t, fv2.ConflictEndorsements, 1, "second call must include only the new conflict")
@@ -370,14 +380,14 @@ func TestPool_FormFinalization_SnapshotAlwaysPresentForCombine(t *testing.T) {
 	sk2, _ := newKeyPair(t, "k2")
 
 	addToPool(t, pool, roundEndorsement(t, 1, sk1), pk1, 100)
-	_, err = pool.FormFinalization()
+	_, err = pool.FormFinalization(1)
 	require.NoError(t, err)
 	pool.CommitFinalization()
 
 	// Only a conflict arrives — snapshot of good endorsements is unchanged.
 	pool.AddConflict(roundEndorsement(t, 2, sk2))
 
-	fv, err := pool.FormFinalization()
+	fv, err := pool.FormFinalization(1)
 	require.NoError(t, err)
 	assert.NotNil(t, fv.AggregatedEndorsementSignature, "snapshot must be present even when only conflicts changed")
 	assert.Len(t, fv.EndorserIndexes, 1)
@@ -394,12 +404,12 @@ func TestPool_FormFinalization_SnapshotAlwaysFull(t *testing.T) {
 	sk2, pk2 := newKeyPair(t, "k2")
 	addToPool(t, pool, roundEndorsement(t, 1, sk1), pk1, 100)
 
-	_, err = pool.FormFinalization()
+	_, err = pool.FormFinalization(1)
 	require.NoError(t, err)
 
 	addToPool(t, pool, roundEndorsement(t, 2, sk2), pk2, 200)
 
-	fv, err := pool.FormFinalization()
+	fv, err := pool.FormFinalization(1)
 	require.NoError(t, err)
 	assert.Len(t, fv.EndorserIndexes, 2, "snapshot must include both endorsers")
 }
@@ -413,17 +423,80 @@ func TestPool_FormFinalization_ConflictsOnlyNoGoodEndorsements(t *testing.T) {
 	pool.AddConflict(roundEndorsement(t, 1, sk))
 	require.True(t, pool.HasUpdate())
 
-	fv, err := pool.FormFinalization()
+	fv, err := pool.FormFinalization(1)
 	require.NoError(t, err)
 	assert.Nil(t, fv.AggregatedEndorsementSignature, "no good endorsements → no aggregate sig")
 	assert.Len(t, fv.ConflictEndorsements, 1)
+}
+
+func TestPool_FormFinalization_ConflictsOnlyVotingIsValid(t *testing.T) {
+	pool, err := endorsementpool.NewEndorsementPool(5)
+	require.NoError(t, err)
+
+	sk1, _ := newKeyPair(t, "k1")
+	sk2, _ := newKeyPair(t, "k2")
+	require.True(t, pool.AddConflict(roundEndorsement(t, 1, sk1)))
+	require.True(t, pool.AddConflict(roundEndorsement(t, 2, sk2)))
+
+	const roundFinalizedHeight proto.Height = 5
+	fv, err := pool.FormFinalization(roundFinalizedHeight)
+	require.NoError(t, err)
+	assert.False(t, fv.IsEmpty())
+	assert.Nil(t, fv.AggregatedEndorsementSignature)
+	assert.Empty(t, fv.EndorserIndexes)
+	assert.Len(t, fv.ConflictEndorsements, 2)
+	assert.Equal(t, roundFinalizedHeight, fv.FinalizedBlockHeight,
+		"conflict-only voting must carry the round's finalized height")
+	assert.NoError(t, fv.Validate(), "conflict-only voting must pass validation")
+}
+
+func TestPool_FormFinalization_ConflictsOnlyZeroRoundHeightFails(t *testing.T) {
+	pool, err := endorsementpool.NewEndorsementPool(5)
+	require.NoError(t, err)
+
+	sk, _ := newKeyPair(t, "k")
+	require.True(t, pool.AddConflict(roundEndorsement(t, 1, sk)))
+
+	_, err = pool.FormFinalization(0)
+	require.ErrorContains(t, err, "invalid round finalized height 0")
+
+	// Committing after the failed call must not consume the pending conflict.
+	pool.CommitFinalization()
+	assert.True(t, pool.HasUpdate(), "failed FormFinalization must not consume pending conflicts")
+	fv, err := pool.FormFinalization(1)
+	require.NoError(t, err)
+	assert.Len(t, fv.ConflictEndorsements, 1, "the conflict must still be pending after the failed call")
+}
+
+func TestPool_FormFinalization_GoodEndorsementsUseEndorsedHeight(t *testing.T) {
+	// With good endorsements the height comes from the endorsements (the aggregated signature covers it),
+	// not from the round height argument.
+	pool, err := endorsementpool.NewEndorsementPool(5)
+	require.NoError(t, err)
+
+	sk1, pk1 := newKeyPair(t, "k1")
+	sk2, _ := newKeyPair(t, "k2")
+	addToPool(t, pool, signedEndorsement(t, 1, newBlockID(t, "fin"), 3, newBlockID(t, "end"), sk1), pk1, 100)
+	require.True(t, pool.AddConflict(roundEndorsement(t, 2, sk2)))
+
+	fv, err := pool.FormFinalization(7)
+	require.NoError(t, err)
+	assert.Equal(t, proto.Height(3), fv.FinalizedBlockHeight)
+	assert.NotNil(t, fv.AggregatedEndorsementSignature)
+	assert.NoError(t, fv.Validate())
+
+	// The round height check applies to conflict-only votings only.
+	fv, err = pool.FormFinalization(0)
+	require.NoError(t, err)
+	assert.Equal(t, proto.Height(3), fv.FinalizedBlockHeight)
+	assert.NoError(t, fv.Validate())
 }
 
 func TestPool_FormFinalization_ErrorWhenEmpty(t *testing.T) {
 	pool, err := endorsementpool.NewEndorsementPool(5)
 	require.NoError(t, err)
 
-	_, err = pool.FormFinalization()
+	_, err = pool.FormFinalization(1)
 	assert.Error(t, err, "FormFinalization on empty pool must return error")
 }
 
@@ -434,7 +507,7 @@ func TestPool_ResetClearsAllState(t *testing.T) {
 	sk, pk := newKeyPair(t, "k")
 	addToPool(t, pool, roundEndorsement(t, 1, sk), pk, 100)
 	pool.AddConflict(roundEndorsement(t, 2, sk))
-	_, err = pool.FormFinalization()
+	_, err = pool.FormFinalization(1)
 	require.NoError(t, err)
 
 	pool.Reset()

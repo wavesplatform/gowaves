@@ -3,36 +3,37 @@ package ride //nolint:testpackage // White-box tests of the unexported list and 
 import (
 	"fmt"
 	stdmath "math"
+	"math/big"
 	"math/rand/v2" // nosemgrep: go.lang.security.audit.crypto.math_random.math-random-used
 	"slices"
-	"sort"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/wavesplatform/gowaves/pkg/ride/math"
 )
 
-// referenceMedian is the median algorithm used before the optimization.
-func referenceMedian(values []int) rideInt {
+// referenceMedian is a straightforward median that averages the middle pair with math/big,
+// so it cannot overflow: floor((a + b) / 2) as computed by the Scala node.
+func referenceMedian(values []int64) rideInt {
 	items := slices.Clone(values)
-	sort.Ints(items)
+	slices.Sort(items)
 	half := len(items) / 2
 	if len(items)%2 == 1 {
 		return rideInt(items[half])
 	}
-	return rideInt(math.FloorDiv(int64(items[half-1])+int64(items[half]), 2))
+	sum := new(big.Int).Add(big.NewInt(items[half-1]), big.NewInt(items[half]))
+	// Rsh on big.Int rounds towards negative infinity.
+	return rideInt(sum.Rsh(sum, 1).Int64())
 }
 
-func referenceMinMax(values []int) (rideInt, rideInt) {
+func referenceMinMax(values []int64) (rideInt, rideInt) {
 	return rideInt(slices.Min(values)), rideInt(slices.Max(values))
 }
 
 func TestMedianMinMaxMatchReference(t *testing.T) {
 	rnd := rand.New(rand.NewPCG(1, 2))
-	sizes := []int{2, 3, 4, 5, medianStackBufferSize - 1, medianStackBufferSize, medianStackBufferSize + 1, 100, 999,
+	sizes := []int{1, 2, 3, 4, 5, medianStackBufferSize - 1, medianStackBufferSize, medianStackBufferSize + 1, 100, 999,
 		maxListSize}
 	gens := map[string]func() rideInt{
 		"small":    func() rideInt { return rideInt(rnd.IntN(10) - 5) },
@@ -44,11 +45,11 @@ func TestMedianMinMaxMatchReference(t *testing.T) {
 	}
 	for name, gen := range gens {
 		for _, size := range sizes {
-			values := make([]int, size)
+			values := make([]int64, size)
 			list := make(rideList, size)
 			for i := range list {
 				v := gen()
-				values[i] = int(v)
+				values[i] = int64(v)
 				list[i] = v
 			}
 			orig := make(rideList, size)
@@ -91,7 +92,6 @@ func TestMedianMinMaxErrors(t *testing.T) {
 		err  string
 	}{
 		{median, []rideType{rideList{}}, "median: invalid list size 0"},
-		{median, []rideType{rideList{rideInt(1)}}, "median: invalid list size 1"},
 		{median, []rideType{large}, "median: invalid list size 1001"},
 		{median, []rideType{mixed}, "median: unexpected type of list element 'String'"},
 		{median, []rideType{mixedLarge}, "median: unexpected type of list element 'Unit'"},

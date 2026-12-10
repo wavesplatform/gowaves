@@ -506,3 +506,146 @@ func TestMulInt64(t *testing.T) {
 		assert.Equal(t, test.r, r, "%d * %d", test.a, test.b)
 	}
 }
+
+func TestFloorAverageBigInt(t *testing.T) {
+	bi := func(v int64) *big.Int { return big.NewInt(v) }
+	for i, tc := range []struct {
+		x, y     *big.Int
+		expected *big.Int
+	}{
+		// Same sign.
+		{bi(1), bi(4), bi(2)},
+		{bi(4), bi(1), bi(2)},
+		{bi(2), bi(4), bi(3)},
+		{bi(7), bi(7), bi(7)},
+		{bi(-4), bi(-1), bi(-3)},
+		{bi(-1), bi(-4), bi(-3)},
+		{bi(-1), bi(-2), bi(-2)},
+		{bi(-2), bi(-4), bi(-3)},
+		{bi(0), bi(0), bi(0)},
+		{MaxBigInt, MaxBigInt, MaxBigInt},
+		{MinBigInt, MinBigInt, MinBigInt},
+		{new(big.Int).Sub(MaxBigInt, bi(1)), MaxBigInt, new(big.Int).Sub(MaxBigInt, bi(1))},
+		{new(big.Int).Add(MinBigInt, bi(1)), MinBigInt, MinBigInt},
+		// Mixed sign.
+		{bi(3), bi(-8), bi(-3)},
+		{bi(-8), bi(3), bi(-3)},
+		{bi(5), bi(-1), bi(2)},
+		{bi(-5), bi(5), bi(0)},
+		{bi(0), bi(3), bi(1)},
+		{bi(0), bi(-3), bi(-2)},
+		{MaxBigInt, MinBigInt, bi(-1)},
+		{MinBigInt, MaxBigInt, bi(-1)},
+		// Odd negative sum.
+		{bi(1), bi(-4), bi(-2)},
+		{bi(-4), bi(1), bi(-2)},
+		{bi(2), bi(-3), bi(-1)},
+		{bi(-3), bi(0), bi(-2)},
+	} {
+		t.Run(fmt.Sprintf("%d", i), func(t *testing.T) {
+			r := FloorAverageBigInt(new(big.Int).Set(tc.x), new(big.Int).Set(tc.y))
+			assert.Zero(t, tc.expected.Cmp(r), "avg(%s, %s): expected %s, got %s", tc.x, tc.y, tc.expected, r)
+		})
+	}
+}
+
+func TestFloorAverageBigIntMatchesFloorOfHalfSum(t *testing.T) {
+	rng := rand.New(rand.NewPCG(42, 7)) // nosemgrep: go.lang.security.audit.crypto.math_random.math-random-used
+	for range 10000 {
+		x := big.NewInt(rng.Int64N(2001) - 1000)
+		y := big.NewInt(rng.Int64N(2001) - 1000)
+		// Rsh on big.Int rounds towards negative infinity, giving floor((x + y) / 2).
+		expected := new(big.Int).Rsh(new(big.Int).Add(x, y), 1)
+		r := FloorAverageBigInt(new(big.Int).Set(x), new(big.Int).Set(y))
+		require.Zero(t, expected.Cmp(r), "avg(%s, %s): expected %s, got %s", x, y, expected, r)
+	}
+}
+
+func TestFloorAverageBigIntMatchesFloorOfHalfSumFullRange(t *testing.T) {
+	rng := rand.New(rand.NewPCG(11, 13)) // nosemgrep: go.lang.security.audit.crypto.math_random.math-random-used
+	// randomBigInt returns a value in [-(2^511 - 1), 2^511 - 1], within the BigInt bounds.
+	randomBigInt := func() *big.Int {
+		buf := make([]byte, 64)
+		for i := range buf {
+			buf[i] = byte(rng.UintN(256))
+		}
+		v := new(big.Int).Rsh(new(big.Int).SetBytes(buf), 1)
+		if rng.IntN(2) == 0 {
+			v.Neg(v)
+		}
+		return v
+	}
+	for range 10000 {
+		x := randomBigInt()
+		y := randomBigInt()
+		expected := new(big.Int).Rsh(new(big.Int).Add(x, y), 1)
+		r := FloorAverageBigInt(new(big.Int).Set(x), new(big.Int).Set(y))
+		require.Zero(t, expected.Cmp(r), "avg(%s, %s): expected %s, got %s", x, y, expected, r)
+		require.True(t, r.Cmp(MinBigInt) >= 0 && r.Cmp(MaxBigInt) <= 0, "avg(%s, %s) = %s is out of bounds", x, y, r)
+	}
+}
+
+func TestFloorAverage(t *testing.T) {
+	for _, tc := range []struct {
+		x, y     int64
+		expected int64
+	}{
+		// Same sign.
+		{1, 4, 2},
+		{4, 1, 2},
+		{2, 4, 3},
+		{7, 7, 7},
+		{-4, -1, -3},
+		{-1, -4, -3},
+		{-1, -2, -2},
+		{-2, -4, -3},
+		{0, 0, 0},
+		{0, math.MaxInt64, math.MaxInt64 / 2},
+		{math.MaxInt64, math.MaxInt64, math.MaxInt64},
+		{math.MinInt64, math.MinInt64, math.MinInt64},
+		{math.MaxInt64, math.MaxInt64 - 2, math.MaxInt64 - 1},
+		{math.MaxInt64 - 1, math.MaxInt64, math.MaxInt64 - 1},
+		{math.MinInt64 + 1, math.MinInt64, math.MinInt64},
+		{math.MinInt64, math.MinInt64 + 2, math.MinInt64 + 1},
+		{-1, math.MinInt64, math.MinInt64/2 - 1},
+		// Mixed sign.
+		{3, -8, -3},
+		{-8, 3, -3},
+		{5, -1, 2},
+		{-5, 5, 0},
+		{0, 3, 1},
+		{0, -3, -2},
+		{0, math.MinInt64, math.MinInt64 / 2},
+		{math.MinInt64, 0, math.MinInt64 / 2},
+		{math.MaxInt64, math.MinInt64, -1},
+		{math.MinInt64, math.MaxInt64, -1},
+		{1, math.MinInt64, math.MinInt64 / 2},
+		// Odd negative sum.
+		{1, -4, -2},
+		{-4, 1, -2},
+		{2, -3, -1},
+		{-3, 0, -2},
+	} {
+		t.Run(fmt.Sprintf("%d_%d", tc.x, tc.y), func(t *testing.T) {
+			assert.Equal(t, tc.expected, FloorAverage(tc.x, tc.y))
+		})
+	}
+}
+
+func TestFloorAverageMatchesBigInt(t *testing.T) {
+	rng := rand.New(rand.NewPCG(17, 19)) // nosemgrep: go.lang.security.audit.crypto.math_random.math-random-used
+	extremes := []int64{math.MinInt64, math.MinInt64 + 1, -2, -1, 0, 1, 2, math.MaxInt64 - 1, math.MaxInt64}
+	gens := []func() int64{
+		func() int64 { return rng.Int64N(2001) - 1000 },
+		func() int64 { return int64(rng.Uint64()) }, //nolint:gosec // Full int64 range including negatives.
+		func() int64 { return extremes[rng.IntN(len(extremes))] },
+	}
+	for range 100000 {
+		x := gens[rng.IntN(len(gens))]()
+		y := gens[rng.IntN(len(gens))]()
+		// Rsh on big.Int rounds towards negative infinity, giving floor((x + y) / 2).
+		expected := new(big.Int).Rsh(new(big.Int).Add(big.NewInt(x), big.NewInt(y)), 1)
+		require.True(t, expected.IsInt64(), "avg(%d, %d) = %s is out of int64 range", x, y, expected)
+		require.Equal(t, expected.Int64(), FloorAverage(x, y), "avg(%d, %d)", x, y)
+	}
+}

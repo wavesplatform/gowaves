@@ -126,7 +126,8 @@ func receiveFromRemote(
 			return errors.Wrap(err, "failed to read header")
 		}
 		// received too big message, probably it's an error
-		if l := int(header.HeaderLength() + header.PayloadLength()); l > maxMessageSize {
+		// The sum is computed in uint64 to avoid uint32 wraparound on attacker-controlled payload length.
+		if l := uint64(header.HeaderLength()) + uint64(header.PayloadLength()); l > maxMessageSize {
 			return errors.Errorf("received too long message, size=%d > max=%d", l, maxMessageSize)
 		}
 

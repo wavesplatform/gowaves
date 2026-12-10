@@ -1,11 +1,16 @@
 package ride
 
 import (
+	stderrs "errors"
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/wavesplatform/gowaves/pkg/ride/ast"
+	ridec "github.com/wavesplatform/gowaves/pkg/ride/compiler"
 )
 
 func TestListRemoveByIndex(t *testing.T) {
@@ -102,6 +107,79 @@ func TestFill(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, test.r, r)
 			}
+		})
+	}
+}
+
+func TestMedianInt(t *testing.T) {
+	ints := func(values ...int64) rideList {
+		r := make(rideList, len(values))
+		for i, v := range values {
+			r[i] = rideInt(v)
+		}
+		return r
+	}
+	oneToThousand := make(rideList, maxListSize)
+	for i := range oneToThousand {
+		oneToThousand[i] = rideInt(i + 1)
+	}
+	for _, test := range []struct {
+		name string
+		list rideList
+		r    rideInt
+	}{
+		// Cases from the Scala node tests (IntegrationTest, "List[Int] median - ...").
+		{"single", ints(7), 7},
+		{"single zero", ints(0), 0},
+		{"single max", ints(math.MaxInt64), math.MaxInt64},
+		{"single min", ints(math.MinInt64), math.MinInt64},
+		{"even mixed sign", ints(3, -8), -3},
+		{"even near max", ints(math.MaxInt64, math.MaxInt64-2), math.MaxInt64 - 1},
+		{"zero and min", ints(0, math.MinInt64), math.MinInt64 / 2},
+		// Overflow-prone sums.
+		{"max max", ints(math.MaxInt64, math.MaxInt64), math.MaxInt64},
+		{"min min", ints(math.MinInt64, math.MinInt64), math.MinInt64},
+		{"min max", ints(math.MinInt64, math.MaxInt64), -1},
+		{"near min", ints(math.MinInt64, math.MinInt64+2), math.MinInt64 + 1},
+		{"max max min min", ints(math.MaxInt64, math.MinInt64, math.MaxInt64, math.MinInt64), -1},
+		// Non-overflowing inputs that already matched Scala.
+		{"one to four", ints(1, 2, 3, 4), 2},
+		{"negative even", ints(-4, -1, -3, -2), -3},
+		{"odd", ints(5, -7, 1), 1},
+		{"one to thousand", oneToThousand, 500},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			orig := make(rideList, len(test.list))
+			copy(orig, test.list)
+			r, err := median(nil, test.list)
+			require.NoError(t, err)
+			assert.Equal(t, test.r, r)
+			assert.Equal(t, orig, test.list, "argument list must stay unchanged")
+		})
+	}
+	_, err := median(nil, rideList{})
+	assert.EqualError(t, err, "median: invalid list size 0")
+}
+
+func TestMedianIntInScript(t *testing.T) {
+	const scriptTmpl = `
+		{-# STDLIB_VERSION %d #-}
+		{-# CONTENT_TYPE EXPRESSION #-}
+		{-# SCRIPT_TYPE ACCOUNT #-}
+		median([7]) == 7 &&
+		median([1, 2, 3, 4]) == 2 &&
+		median([3, -8]) == -3 &&
+		median([9223372036854775807, 9223372036854775805]) == 9223372036854775806 &&
+		median([9223372036854775807, 9223372036854775807]) == 9223372036854775807`
+	for v := ast.LibV4; v <= ast.CurrentMaxLibraryVersion(); v++ {
+		t.Run(fmt.Sprintf("libV%d", v), func(t *testing.T) {
+			tree, errs := ridec.CompileToTree(fmt.Sprintf(scriptTmpl, v))
+			require.NoError(t, stderrs.Join(errs...))
+			require.Equal(t, v, tree.LibVersion)
+			env := newTestEnv(t).withLibVersion(v).withComplexityLimit(10_000).toEnv()
+			r, err := CallVerifier(env, tree)
+			require.NoError(t, err)
+			assert.True(t, r.Result())
 		})
 	}
 }

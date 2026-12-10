@@ -246,7 +246,8 @@ type EndorsementPool interface {
 	HasUpdate() bool
 	// FormFinalization produces a FinalizationVoting and saves a pending watermark snapshot.
 	// CommitFinalization must be called after the carrying microblock is successfully applied.
-	FormFinalization() (proto.FinalizationVoting, error)
+	// roundFinalizedHeight is the current round's finalized height, used for conflict-only votings.
+	FormFinalization(roundFinalizedHeight proto.Height) (proto.FinalizationVoting, error)
 	// CommitFinalization advances committed watermarks to the state saved by FormFinalization.
 	// Must be called after the microblock carrying the voting is successfully applied.
 	CommitFinalization()

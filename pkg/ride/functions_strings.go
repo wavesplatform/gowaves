@@ -2,6 +2,7 @@ package ride
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"unicode"
@@ -134,9 +135,11 @@ func concatStrings(_ environment, args ...rideType) (rideType, error) {
 	if err != nil {
 		return nil, errors.Wrap(err, "concatStrings")
 	}
-	l := len(s1) + len(s2) // Check size in bytes of resulting string
-	if l > maxMessageLength {
-		return nil, errors.Errorf("concatStrings: length of result (%d) is greater than allowed (%d)", l, maxMessageLength)
+	// Scala sumString limits the result to DataEntryValueMax (Short.MaxValue) UTF-8 bytes.
+	l := len(s1) + len(s2)
+	if l > proto.MaxDataEntryValueSize {
+		return nil, errors.Errorf("concatStrings: length of result (%d) is greater than allowed (%d)",
+			l, proto.MaxDataEntryValueSize)
 	}
 	out := s1 + s2
 	return rideString(out), nil
@@ -509,21 +512,38 @@ func mkString(list []rideType, sep string, listSizeLimit, resultLengthLimit int,
 	if err != nil {
 		return "", err
 	}
-	if lErr := checkMkStringLength(len(parts), pl, len(sep), resultLengthLimit); lErr != nil {
+	if lErr := checkMkStringLength(len(parts), pl, sep, resultLengthLimit); lErr != nil {
 		return "", lErr
 	}
 	return strings.Join(parts, sep), nil
 }
 
-func checkMkStringLength(partsCount, partsLength, sepLength, resultLengthLimit int) error {
-	var expectedLength = 0
+// checkMkStringLength checks the length of the string joined from partsCount parts of total length partsLength
+// with separator sep. As in Scala, the separator is measured in UTF-16 code units for the resultLengthLimit check,
+// and the joined string must also fit proto.MaxDataEntryValueSize bytes, the limit of Ride strings.
+func checkMkStringLength(partsCount, partsLength int, sep string, resultLengthLimit int) error {
+	expectedLength := partsLength
+	resultSize := partsLength
 	if partsCount > 1 {
-		expectedLength = partsLength + (partsCount-1)*sepLength
+		expectedLength += (partsCount - 1) * utf16Length(sep)
+		resultSize += (partsCount - 1) * len(sep)
 	}
 	if expectedLength > resultLengthLimit {
 		return errors.Errorf("result length %d exceeds maximum allowed %d", expectedLength, resultLengthLimit)
 	}
+	if resultSize > proto.MaxDataEntryValueSize {
+		return errors.Errorf("result size %d bytes exceeds maximum allowed %d", resultSize, proto.MaxDataEntryValueSize)
+	}
 	return nil
+}
+
+// utf16Length returns the length of the string in UTF-16 code units, the same as Java's String.length().
+func utf16Length(s string) int {
+	n := 0
+	for _, r := range s {
+		n += utf16.RuneLen(r)
+	}
+	return n
 }
 
 // mkStringStrict is the equivalent of mkString that accepts only lists of strings and joins the strings directly
@@ -541,7 +561,7 @@ func mkStringStrict(list []rideType, sep string, listSizeLimit, resultLengthLimi
 		}
 		pl += len(rs)
 	}
-	if err := checkMkStringLength(ll, pl, len(sep), resultLengthLimit); err != nil {
+	if err := checkMkStringLength(ll, pl, sep, resultLengthLimit); err != nil {
 		return "", err
 	}
 	if ll == 0 {
@@ -576,7 +596,7 @@ func makeString(_ environment, args ...rideType) (rideType, error) {
 	if err != nil {
 		return nil, errors.Wrap(err, "makeString")
 	}
-	r, err := mkString(list, string(sep), maxListSize, maxMessageLength, looseStringList)
+	r, err := mkString(list, string(sep), maxListSize, makeString11CResultLengthLimit, looseStringList)
 	if err != nil {
 		return nil, errors.Wrap(err, "makeString")
 	}
@@ -627,10 +647,48 @@ func contains(_ environment, args ...rideType) (rideType, error) {
 	return rideBoolean(strings.Contains(s1, s2)), nil
 }
 
+// replaceResultLength returns the length in bytes of the string of length sLen after count occurrences of
+// a substring of length oLen are replaced with a string of length nLen.
+// The second return value is false if the length doesn't fit into int.
+func replaceResultLength(sLen, count, oLen, nLen int) (int, bool) {
+	if nLen <= oLen {
+		// Can't overflow: the replaced occurrences don't overlap, so count*oLen <= sLen.
+		return sLen - count*(oLen-nLen), true
+	}
+	growth := nLen - oLen
+	if count > (math.MaxInt-sLen)/growth {
+		return 0, false
+	}
+	return sLen + count*growth, true
+}
+
+// checkReplaceResultLength checks that the result of replacement fits into the limit of the Scala CONST_STRING.
+// It must be called before the replacement is done to avoid allocating huge strings.
+func checkReplaceResultLength(fName string, sLen, count, oLen, nLen int) error {
+	l, ok := replaceResultLength(sLen, count, oLen, nLen)
+	if !ok {
+		return errors.Errorf("%s: length of result is greater than allowed (%d)", fName, proto.MaxDataEntryValueSize)
+	}
+	if l > proto.MaxDataEntryValueSize {
+		return errors.Errorf("%s: length of result (%d) is greater than allowed (%d)",
+			fName, l, proto.MaxDataEntryValueSize)
+	}
+	return nil
+}
+
+// TODO: With an empty target Scala (Java) inserts the replacement at every UTF-16 code unit, while Go inserts it
+// at every rune. The results differ for strings containing characters outside the BMP (surrogate pairs).
+
 func replaceFirst(_ environment, args ...rideType) (rideType, error) {
 	s, o, n, err := threeStringsArgs(args)
 	if err != nil {
 		return nil, errors.Wrap(err, "replaceFirst")
+	}
+	if !strings.Contains(s, o) { // Scala returns the source string unchanged if the target is not found.
+		return rideString(s), nil
+	}
+	if lErr := checkReplaceResultLength("replaceFirst", len(s), 1, len(o), len(n)); lErr != nil {
+		return nil, lErr
 	}
 	return rideString(strings.Replace(s, o, n, 1)), nil
 }
@@ -639,6 +697,12 @@ func replaceAll(_ environment, args ...rideType) (rideType, error) {
 	s, o, n, err := threeStringsArgs(args)
 	if err != nil {
 		return nil, errors.Wrap(err, "replaceAll")
+	}
+	// With an empty target strings.Count returns the rune count + 1, the same number of insertions as
+	// strings.ReplaceAll does.
+	c := strings.Count(s, o)
+	if lErr := checkReplaceResultLength("replaceAll", len(s), c, len(o), len(n)); lErr != nil {
+		return nil, lErr
 	}
 	return rideString(strings.ReplaceAll(s, o, n)), nil
 }

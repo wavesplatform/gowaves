@@ -487,7 +487,7 @@ func medianListBigInt(_ environment, args ...rideType) (rideType, error) {
 		return nil, errors.Wrap(err, "medianListBigInt")
 	}
 	size := len(list)
-	if size > maxListSize || size < 2 {
+	if size > maxListSize || size < 1 {
 		return nil, errors.Errorf("medianListBigInt: invalid list size %d", size)
 	}
 	items, err := toBigIntSlice(list)
@@ -499,9 +499,10 @@ func medianListBigInt(_ environment, args ...rideType) (rideType, error) {
 	if size%2 == 1 {
 		return rideBigInt{v: items[half]}, nil
 	}
-	// FloorDivBigInt modifies its arguments, so both of them must be new values.
-	x := new(big.Int).Add(items[half-1], items[half])
-	r := math.FloorDivBigInt(x, big.NewInt(2))
+	// FloorAverageBigInt modifies its arguments, so pass copies to keep the list items unchanged.
+	x := new(big.Int).Set(items[half-1])
+	y := new(big.Int).Set(items[half])
+	r := math.FloorAverageBigInt(x, y)
 	return rideBigInt{v: r}, nil
 }
 

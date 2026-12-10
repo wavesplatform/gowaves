@@ -385,13 +385,13 @@ func median(_ environment, args ...rideType) (rideType, error) {
 		return nil, errors.Wrap(err, "median")
 	}
 	size := len(list)
-	if size > maxListSize || size < 2 {
+	if size > maxListSize || size < 1 {
 		return nil, errors.Errorf("median: invalid list size %d", size)
 	}
-	var buf [medianStackBufferSize]int
+	var buf [medianStackBufferSize]int64
 	items := buf[:0]
 	if size > len(buf) {
-		items = make([]int, 0, size)
+		items = make([]int64, 0, size)
 	}
 	items, err = appendInts(items, list)
 	if err != nil {
@@ -401,9 +401,8 @@ func median(_ environment, args ...rideType) (rideType, error) {
 	half := size / 2
 	if size%2 == 1 {
 		return rideInt(items[half]), nil
-	} else {
-		return rideInt(math.FloorDiv(int64(items[half-1])+int64(items[half]), 2)), nil
 	}
+	return rideInt(math.FloorAverage(items[half-1], items[half])), nil
 }
 
 func listMax(_ environment, args ...rideType) (rideType, error) {
@@ -550,30 +549,31 @@ func lastIndexOfElement(list rideList, e rideType) int {
 
 // appendInts appends the values of the list of Int elements to items.
 // It fails on the first element that is not an Int.
-func appendInts(items []int, list rideList) ([]int, error) {
+// Values are kept as int64 to preserve the full range of Ride Int on 32-bit platforms.
+func appendInts(items []int64, list rideList) ([]int64, error) {
 	for _, el := range list {
 		item, ok := el.(rideInt)
 		if !ok {
 			return nil, unexpectedListElementTypeError(el)
 		}
-		items = append(items, int(item))
+		items = append(items, int64(item))
 	}
 	return items, nil
 }
 
 // intListMinMax returns the minimal and maximal values of the non-empty list of Int elements.
 // It fails on the first element that is not an Int.
-func intListMinMax(list rideList) (int, int, error) {
+func intListMinMax(list rideList) (int64, int64, error) {
 	if len(list) == 0 {
 		panic("empty list")
 	}
-	var mn, mx int
+	var mn, mx int64
 	for i, el := range list {
 		item, ok := el.(rideInt)
 		if !ok {
 			return 0, 0, unexpectedListElementTypeError(el)
 		}
-		v := int(item)
+		v := int64(item)
 		if i == 0 {
 			mn, mx = v, v
 			continue

@@ -319,15 +319,14 @@ func (m *MicroBlockMessage) UnmarshalBinary(data []byte) error {
 	if h.ContentID != ContentIDMicroblock {
 		return errors.Errorf("wrong ContentID in Header: %x", h.ContentID)
 	}
-	data = data[17:]
-
-	if len(data) < crypto.SignatureSize*2+1 {
+	payload, err := payloadOf(data, h)
+	if err != nil {
+		return errors.Wrap(err, "MicroBlockMessage UnmarshalBinary")
+	}
+	if len(payload) < crypto.SignatureSize*2+1 {
 		return errors.New("invalid micro block size")
 	}
-	b := make([]byte, len(data[:h.payloadLength]))
-	copy(b, data)
-
-	m.Body = b
+	m.Body = bytes.Clone(payload)
 	return nil
 }
 
@@ -445,8 +444,11 @@ func (m *MicroBlockRequestMessage) UnmarshalBinary(data []byte) error {
 	if h.ContentID != ContentIDMicroblockRequest {
 		return errors.Errorf("wrong ContentID in Header: %x", h.ContentID)
 	}
-	data = data[17:]
-	id, err := NewBlockIDFromBytes(data[:h.payloadLength])
+	payload, err := payloadOf(data, h)
+	if err != nil {
+		return errors.Wrap(err, "MicroBlockRequestMessage UnmarshalBinary")
+	}
+	id, err := NewBlockIDFromBytes(payload)
 	if err != nil {
 		return fmt.Errorf("failed to unmarshal MicroBlockRequestMessage: %w", err)
 	}
@@ -581,10 +583,11 @@ func (m *MicroBlockInvMessage) UnmarshalBinary(data []byte) error {
 	if h.ContentID != ContentIDInvMicroblock {
 		return errors.Errorf("wrong ContentID in Header: %x", h.ContentID)
 	}
-	data = data[17:]
-	body := make([]byte, h.payloadLength)
-	copy(body, data[:h.payloadLength])
-	m.Body = body
+	payload, err := payloadOf(data, h)
+	if err != nil {
+		return errors.Wrap(err, "MicroBlockInvMessage UnmarshalBinary")
+	}
+	m.Body = bytes.Clone(payload)
 	return nil
 }
 

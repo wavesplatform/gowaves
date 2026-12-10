@@ -306,7 +306,9 @@ func TestBigIntListFunctionsEdgeCases(t *testing.T) {
 			"minListBigInt: unexpected type of list element 'String'"},
 		{"median/even negative", medianListBigInt,
 			rideList{toRideBigInt(-4), toRideBigInt(-1), toRideBigInt(-3), toRideBigInt(-2)},
-			toRideBigInt(-2), ""},
+			toRideBigInt(-3), ""},
+		{"median/single", medianListBigInt, single, toRideBigInt(-7), ""},
+		{"median/empty", medianListBigInt, rideList{}, nil, "medianListBigInt: invalid list size 0"},
 		{"median/wrong type", medianListBigInt, rideList{toRideBigInt(1), rideInt(2)}, nil,
 			"medianListBigInt: unexpected type of list element 'Int'"},
 	} {

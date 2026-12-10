@@ -127,27 +127,25 @@ func (f *FinalizationVoting) IsEmpty() bool {
 		(f.AggregatedEndorsementSignature == nil)
 }
 
-// validateEndorsementsSet checks that endorsements, the finalized block height and the aggregated signature come as
-// a set: a voting either carries endorsements together with the endorsed height and the aggregated signature of them,
-// or none of the three. Votings that carry conflicting endorsements only have no endorsements at all.
+// validateEndorsementsSet checks the finalized block height and the aggregated signature of a non-empty voting.
+// Following the Scala node, every non-empty voting must carry a finalized block height not less than the genesis
+// block height, including votings that carry conflicting endorsements only: the miner fills them with the finalized
+// height of the current round. The aggregated endorsement signature must be present if and only if the voting has
+// endorsements.
 func (f *FinalizationVoting) validateEndorsementsSet() error {
 	const genesisBlockHeight = 1
-	if len(f.EndorserIndexes) == 0 {
-		if f.FinalizedBlockHeight != 0 {
-			return fmt.Errorf("invalid finalization voting: non-zero finalized block height %d "+
-				"in voting without endorsements", f.FinalizedBlockHeight)
-		}
-		if f.AggregatedEndorsementSignature != nil {
-			return errors.New("invalid finalization voting: aggregated endorsement signature " +
-				"in voting without endorsements")
-		}
-		return nil
-	}
 	if f.FinalizedBlockHeight < genesisBlockHeight {
 		return fmt.Errorf(
 			"invalid finalization voting: finalized block height %d is less than genesis block height %d",
 			f.FinalizedBlockHeight, genesisBlockHeight,
 		)
+	}
+	if len(f.EndorserIndexes) == 0 {
+		if f.AggregatedEndorsementSignature != nil {
+			return errors.New("invalid finalization voting: aggregated endorsement signature " +
+				"in voting without endorsements")
+		}
+		return nil
 	}
 	if f.AggregatedEndorsementSignature == nil {
 		return errors.New("invalid finalization voting: no aggregated endorsement signature")
@@ -155,8 +153,10 @@ func (f *FinalizationVoting) validateEndorsementsSet() error {
 	return nil
 }
 
-// Validate checks that FinalizationVoting is consistent: endorsements come together with the endorsed height and
-// their aggregated signature, and there are no duplicate endorsers indexes.
+// Validate checks that FinalizationVoting is consistent. A voting with all fields unset is empty and valid.
+// A non-empty voting must carry endorsements or conflicting endorsements (or both), a finalized block height not
+// less than the genesis block height, an aggregated signature if and only if endorsements are present, and no
+// duplicate endorsers indexes.
 func (f *FinalizationVoting) Validate() error {
 	if f.IsEmpty() { // Empty structure nothing to check.
 		return nil
