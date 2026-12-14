@@ -748,7 +748,9 @@ func TestMakeStringSingleElementLimit(t *testing.T) {
 		assert.EqualError(t, err, "makeString: result length 32768 exceeds maximum allowed 32767")
 		r, err := makeString(nil, list, rideString(""))
 		require.NoError(t, err)
-		assert.Len(t, string(r.(rideString)), 32767)
+		rs, ok := r.(rideString)
+		require.True(t, ok)
+		assert.Len(t, string(rs), 32767)
 	})
 }
 

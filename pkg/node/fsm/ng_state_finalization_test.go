@@ -1,4 +1,4 @@
-package fsm
+package fsm //nolint:testpackage // White-box tests of the unexported NGState internals.
 
 import (
 	"errors"
@@ -43,12 +43,12 @@ func testBLSKeyPair(t *testing.T, seed string) (bls.SecretKey, bls.PublicKey) {
 }
 
 func testSignedEndorsement(
-	t *testing.T, idx uint32, finalizedID proto.BlockID, finalizedHeight uint32, endorsedID proto.BlockID,
+	t *testing.T, finalizedID proto.BlockID, finalizedHeight uint32, endorsedID proto.BlockID,
 	sk bls.SecretKey,
 ) *proto.BlockEndorsement {
 	t.Helper()
 	e := &proto.BlockEndorsement{
-		EndorserIndex:        idx,
+		EndorserIndex:        1,
 		FinalizedBlockID:     finalizedID,
 		FinalizedBlockHeight: finalizedHeight,
 		EndorsedBlockID:      endorsedID,
@@ -96,7 +96,7 @@ func TestRouteBlockEndorsement_FinalizedHeight(t *testing.T) {
 			actions := &recordingActions{}
 			a, pool := newTestNGState(t, st, actions)
 
-			e := testSignedEndorsement(t, 1, finalizedID, uint32(tc.finalizedHeight), parentID, sk)
+			e := testSignedEndorsement(t, finalizedID, uint32(tc.finalizedHeight), parentID, sk)
 			require.NoError(t, a.routeBlockEndorsement(e, gi, parentID))
 
 			if tc.added {
@@ -122,7 +122,7 @@ func TestTryGetCurrentFinalizationVoting_ConflictsOnlyUsesRoundFinalizedHeight(t
 	a, pool := newTestNGState(t, st, &recordingActions{})
 
 	sk, _ := testBLSKeyPair(t, "conflicting")
-	require.True(t, pool.AddConflict(testSignedEndorsement(t, 1, testBlockID(t, "fork"), 7,
+	require.True(t, pool.AddConflict(testSignedEndorsement(t, testBlockID(t, "fork"), 7,
 		testBlockID(t, "parent"), sk)))
 
 	fv, err := a.tryGetCurrentFinalizationVoting(height)
@@ -147,7 +147,7 @@ func TestTryGetCurrentFinalizationVoting_GoodEndorsementsUseEndorsedHeight(t *te
 	a, pool := newTestNGState(t, st, &recordingActions{})
 
 	sk, pk := testBLSKeyPair(t, "endorser")
-	e := testSignedEndorsement(t, 1, testBlockID(t, "canonical"), uint32(endorsedHeight),
+	e := testSignedEndorsement(t, testBlockID(t, "canonical"), uint32(endorsedHeight),
 		testBlockID(t, "parent"), sk)
 	added, err := pool.Add(e, pk, 100)
 	require.NoError(t, err)
@@ -173,7 +173,7 @@ func TestTryGetCurrentFinalizationVoting_LastFinalizedHeightError(t *testing.T) 
 	a, pool := newTestNGState(t, st, &recordingActions{})
 
 	sk, _ := testBLSKeyPair(t, "conflicting")
-	require.True(t, pool.AddConflict(testSignedEndorsement(t, 1, testBlockID(t, "fork"), 7,
+	require.True(t, pool.AddConflict(testSignedEndorsement(t, testBlockID(t, "fork"), 7,
 		testBlockID(t, "parent"), sk)))
 
 	fv, err := a.tryGetCurrentFinalizationVoting(height)
@@ -206,13 +206,13 @@ func TestTryGetCurrentFinalizationVoting_SkipsParentHeightVoting(t *testing.T) {
 
 			sk, pk := testBLSKeyPair(t, "endorser")
 			if tc.good {
-				e := testSignedEndorsement(t, 1, testBlockID(t, "canonical"), uint32(tc.roundFinalizedHeight),
+				e := testSignedEndorsement(t, testBlockID(t, "canonical"), uint32(tc.roundFinalizedHeight),
 					testBlockID(t, "parent"), sk)
 				added, err := pool.Add(e, pk, 100)
 				require.NoError(t, err)
 				require.True(t, added)
 			} else {
-				require.True(t, pool.AddConflict(testSignedEndorsement(t, 1, testBlockID(t, "fork"), 1,
+				require.True(t, pool.AddConflict(testSignedEndorsement(t, testBlockID(t, "fork"), 1,
 					testBlockID(t, "parent"), sk)))
 			}
 
@@ -246,7 +246,7 @@ func TestRouteBlockEndorsement_Conflict(t *testing.T) {
 	actions := &recordingActions{}
 	a, pool := newTestNGState(t, st, actions)
 
-	e := testSignedEndorsement(t, 1, testBlockID(t, "fork"), uint32(conflictHeight), parentID, sk)
+	e := testSignedEndorsement(t, testBlockID(t, "fork"), uint32(conflictHeight), parentID, sk)
 	require.NoError(t, a.routeBlockEndorsement(e, gi, parentID))
 	assert.Len(t, pool.ConflictEndorsements(), 1, "conflicting endorsement at an older height must be recorded")
 	assert.Len(t, actions.sentEndorsements, 1, "conflicting endorsement must be forwarded")
@@ -279,13 +279,13 @@ func TestRouteBlockEndorsement_ConflictWithInvalidSignature(t *testing.T) {
 	a, pool := newTestNGState(t, st, actions)
 
 	// The generator's honest endorsement enters the pool.
-	good := testSignedEndorsement(t, 1, canonicalID, uint32(roundFinalizedHeight), parentID, sk)
+	good := testSignedEndorsement(t, canonicalID, uint32(roundFinalizedHeight), parentID, sk)
 	require.NoError(t, a.routeBlockEndorsement(good, gi, parentID))
 	require.Equal(t, 1, pool.Len())
 	require.Len(t, actions.sentEndorsements, 1)
 
 	// A conflict under the same generator's index, signed with another key, is dropped.
-	forged := testSignedEndorsement(t, 1, testBlockID(t, "fork"), uint32(conflictHeight), parentID, forgerSK)
+	forged := testSignedEndorsement(t, testBlockID(t, "fork"), uint32(conflictHeight), parentID, forgerSK)
 	require.NoError(t, a.routeBlockEndorsement(forged, gi, parentID))
 	assert.Empty(t, pool.ConflictEndorsements(), "badly signed conflict must not be recorded")
 	assert.Len(t, actions.sentEndorsements, 1, "badly signed conflict must not be forwarded")
@@ -305,7 +305,7 @@ func TestRouteBlockEndorsement_HeaderByHeightError(t *testing.T) {
 	actions := &recordingActions{}
 	a, pool := newTestNGState(t, st, actions)
 
-	e := testSignedEndorsement(t, 1, testBlockID(t, "canonical"), uint32(roundFinalizedHeight), parentID, sk)
+	e := testSignedEndorsement(t, testBlockID(t, "canonical"), uint32(roundFinalizedHeight), parentID, sk)
 	assert.ErrorIs(t, a.routeBlockEndorsement(e, gi, parentID), errStorage)
 	assert.Equal(t, 0, pool.Len())
 	assert.Empty(t, pool.ConflictEndorsements())

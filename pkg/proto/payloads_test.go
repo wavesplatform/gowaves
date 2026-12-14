@@ -1,4 +1,4 @@
-package proto
+package proto //nolint:testpackage // White-box tests of the unexported payload decoding helpers.
 
 import (
 	"bytes"
@@ -43,19 +43,18 @@ func requireBoundedAllocs(t *testing.T, f func()) {
 		"decoder made %.0f allocations per run, limit is %d", allocs, maxBoundedAllocs)
 }
 
-// countListContentIDs are the content IDs whose stream payload starts with a uint32 element count.
-var countListContentIDs = []PeerMessageID{
-	ContentIDPeers,
-	ContentIDGetSignatures,
-	ContentIDSignatures,
-	ContentIDGetBlockIDs,
-	ContentIDBlockIDs,
-}
-
 // TestReadMessageFromOversizedCountBoundedAlloc sends a 21-byte frame (header with checksum followed by a
 // 4-byte count of 0xFFFFFFFF) through the stream decoder. The decoder must return an error without allocating
 // memory for the declared number of elements.
 func TestReadMessageFromOversizedCountBoundedAlloc(t *testing.T) {
+	// The content IDs whose stream payload starts with a uint32 element count.
+	countListContentIDs := []PeerMessageID{
+		ContentIDPeers,
+		ContentIDGetSignatures,
+		ContentIDSignatures,
+		ContentIDGetBlockIDs,
+		ContentIDBlockIDs,
+	}
 	for _, id := range countListContentIDs {
 		t.Run(fmt.Sprintf("ContentID-0x%02x", byte(id)), func(t *testing.T) {
 			frame := frameWithPayload(t, id, binary.BigEndian.AppendUint32(nil, math.MaxUint32))
@@ -97,14 +96,14 @@ func TestCountListReadFromOversizedCount(t *testing.T) {
 		for _, in := range inputs {
 			t.Run(pc.name+"/"+in.name, func(t *testing.T) {
 				var (
-					n   int64
-					err error
+					n       int64
+					readErr error
 				)
 				requireBoundedAllocs(t, func() {
-					n, err = pc.new().ReadFrom(bytes.NewReader(in.data))
+					n, readErr = pc.new().ReadFrom(bytes.NewReader(in.data))
 				})
-				require.Error(t, err)
-				assert.ErrorIs(t, err, io.EOF)
+				require.Error(t, readErr)
+				assert.ErrorIs(t, readErr, io.EOF)
 				assert.Equal(t, int64(len(in.data)), n)
 			})
 		}

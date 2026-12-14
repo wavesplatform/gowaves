@@ -11,6 +11,7 @@ import (
 	"math"
 	"net"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -1171,32 +1172,31 @@ func withSpareCapacity(data []byte, spare int) []byte {
 	return buf[:len(data)]
 }
 
-// payloadRequiredContentIDs are the content IDs whose decoders take the payload through payloadOf
-// and therefore must reject a 13-byte frame without the payload checksum.
-var payloadRequiredContentIDs = map[PeerMessageID]struct{}{
-	ContentIDPeers:              {},
-	ContentIDGetSignatures:      {},
-	ContentIDSignatures:         {},
-	ContentIDScore:              {},
-	ContentIDTransaction:        {},
-	ContentIDMicroblock:         {},
-	ContentIDMicroblockRequest:  {},
-	ContentIDInvMicroblock:      {},
-	ContentIDGetBlockIDs:        {},
-	ContentIDBlockIDs:           {},
-	ContentIDBlockSnapshot:      {},
-	ContentIDMicroBlockSnapshot: {},
-	ContentIDBlock:              {},
-	ContentIDEndorseBlock:       {},
-	ContentIDPBBlock:            {},
-	ContentIDPBTransaction:      {},
-}
-
 func TestUnmarshalMessageShortFrameNoPanic(t *testing.T) {
+	// payloadRequiredIDs are the content IDs whose decoders take the payload through payloadOf
+	// and therefore must reject a 13-byte frame without the payload checksum.
+	payloadRequiredIDs := []PeerMessageID{
+		ContentIDPeers,
+		ContentIDGetSignatures,
+		ContentIDSignatures,
+		ContentIDScore,
+		ContentIDTransaction,
+		ContentIDMicroblock,
+		ContentIDMicroblockRequest,
+		ContentIDInvMicroblock,
+		ContentIDGetBlockIDs,
+		ContentIDBlockIDs,
+		ContentIDBlockSnapshot,
+		ContentIDMicroBlockSnapshot,
+		ContentIDBlock,
+		ContentIDEndorseBlock,
+		ContentIDPBBlock,
+		ContentIDPBTransaction,
+	}
 	for _, id := range acceptedContentIDs(t) {
 		t.Run(fmt.Sprintf("ID=%d", id), func(t *testing.T) {
 			frame := zeroPayloadFrame(t, id)
-			_, payloadRequired := payloadRequiredContentIDs[id]
+			payloadRequired := slices.Contains(payloadRequiredIDs, id)
 			unmarshal := func(t *testing.T, data []byte) {
 				var err error
 				require.NotPanics(t, func() { _, err = UnmarshalMessage(data) })
@@ -1205,7 +1205,7 @@ func TestUnmarshalMessageShortFrameNoPanic(t *testing.T) {
 				}
 			}
 			t.Run("ZeroPayloadExactCapacity", func(t *testing.T) {
-				data := frame[:len(frame):len(frame)]
+				data := slices.Clip(frame)
 				require.Equal(t, len(data), cap(data))
 				unmarshal(t, data)
 			})

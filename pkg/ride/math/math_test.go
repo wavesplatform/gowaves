@@ -508,7 +508,7 @@ func TestMulInt64(t *testing.T) {
 }
 
 func TestFloorAverageBigInt(t *testing.T) {
-	bi := func(v int64) *big.Int { return big.NewInt(v) }
+	bi := big.NewInt
 	for i, tc := range []struct {
 		x, y     *big.Int
 		expected *big.Int
@@ -637,7 +637,7 @@ func TestFloorAverageMatchesBigInt(t *testing.T) {
 	extremes := []int64{math.MinInt64, math.MinInt64 + 1, -2, -1, 0, 1, 2, math.MaxInt64 - 1, math.MaxInt64}
 	gens := []func() int64{
 		func() int64 { return rng.Int64N(2001) - 1000 },
-		func() int64 { return int64(rng.Uint64()) }, //nolint:gosec // Full int64 range including negatives.
+		func() int64 { return int64(rng.Uint64()) }, // Full int64 range including negatives.
 		func() int64 { return extremes[rng.IntN(len(extremes))] },
 	}
 	for range 100000 {

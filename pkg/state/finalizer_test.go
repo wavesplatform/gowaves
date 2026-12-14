@@ -1,4 +1,4 @@
-package state
+package state //nolint:testpackage // White-box tests of the unexported finalizer.
 
 import (
 	"fmt"
