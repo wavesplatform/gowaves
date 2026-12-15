@@ -408,6 +408,65 @@ func TestHandshakeTimeout(t *testing.T) {
 	})
 }
 
+// TestWriteWhileSessionIsClosingConnection checks the window between the closing of the connection by the session
+// and the cancellation of the session's context: Write must report the shutdown, not the error of the closed
+// connection.
+func TestWriteWhileSessionIsClosingConnection(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	for _, test := range []struct {
+		name string
+		wrap func(c *slowCloseConn) io.ReadWriteCloser
+	}{
+		{"connection with deadlines", func(c *slowCloseConn) io.ReadWriteCloser { return c }},
+		{"connection without deadlines", func(c *slowCloseConn) io.ReadWriteCloser {
+			return struct{ io.ReadWriteCloser }{c} // Hide deadlines support.
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newRecordingHandler()
+			pipe, peer := net.Pipe()
+			defer func() { _ = peer.Close() }()
+			local := &slowCloseConn{Conn: pipe, closed: make(chan struct{}), release: make(chan struct{})}
+			s, err := networking.NewNetwork().NewSession(t.Context(), test.wrap(local),
+				stubConfig(t, &stubProtocol{}, h).WithHandshakeTimeout(50*time.Millisecond))
+			require.NoError(t, err)
+
+			select {
+			case <-local.closed: // The connection is closed, but the session is still inside drain.
+			case <-time.After(eventTimeout):
+				require.Fail(t, "Session did not close the connection after the handshake timeout")
+			}
+			_, err = s.Write(encodeMessage("late"))
+			close(local.release)
+			require.ErrorIs(t, err, networking.ErrSessionShutdown)
+
+			ev := h.expect(t, evFailure)
+			require.ErrorIs(t, ev.err, networking.ErrHandshakeTimeout)
+			require.ErrorIs(t, s.Close(), networking.ErrHandshakeTimeout)
+			h.expectNoMore(t)
+		})
+	}
+}
+
+// slowCloseConn closes the underlying connection and then blocks in Close until it is released.
+type slowCloseConn struct {
+	net.Conn
+	once    sync.Once
+	closed  chan struct{} // Closed when the underlying connection is closed.
+	release chan struct{} // Close it to let Close return.
+}
+
+func (c *slowCloseConn) Close() error {
+	var err error
+	c.once.Do(func() {
+		err = c.Conn.Close()
+		close(c.closed)
+		<-c.release
+	})
+	return err
+}
+
 func TestRemoteClose(t *testing.T) {
 	defer goleak.VerifyNone(t)
 

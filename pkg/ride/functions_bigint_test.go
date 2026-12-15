@@ -2,12 +2,17 @@ package ride
 
 import (
 	"encoding/hex"
+	stderrs "errors"
 	"fmt"
 	"math"
 	"math/big"
+	"math/rand/v2" // nosemgrep: go.lang.security.audit.crypto.math_random.math-random-used
+	"slices"
 	"testing"
 
 	"github.com/wavesplatform/gowaves/pkg/crypto"
+	"github.com/wavesplatform/gowaves/pkg/ride/ast"
+	ridec "github.com/wavesplatform/gowaves/pkg/ride/compiler"
 	rideMath "github.com/wavesplatform/gowaves/pkg/ride/math"
 	"github.com/wavesplatform/gowaves/pkg/util/common"
 
@@ -795,30 +800,154 @@ func TestStringToBigIntOpt(t *testing.T) {
 }
 
 func TestMedianListBigInt(t *testing.T) {
-	for _, test := range []struct {
+	maxBI := rideBigInt{v: rideMath.MaxBigInt}
+	minBI := rideBigInt{v: rideMath.MinBigInt}
+	for i, test := range []struct {
 		args []rideType
 		fail bool
 		r    rideType
 	}{
-		{[]rideType{toRideList(toRideBigInt(1), toRideBigInt(2), toRideBigInt(3), toRideBigInt(4))}, false, toRideBigInt(3)},
+		{[]rideType{toRideList(toRideBigInt(1), toRideBigInt(2), toRideBigInt(3), toRideBigInt(4))}, false, toRideBigInt(2)},
 		{[]rideType{toRideList(toRideBigInt(1), toRideBigInt(2), toRideBigInt(3), toRideBigInt(4), toRideBigInt(5))}, false, toRideBigInt(3)},
 		{[]rideType{toRideList(toRideBigInt(-1), toRideBigInt(-2), toRideBigInt(-3))}, false, toRideBigInt(-2)},
 		{[]rideType{toRideList(toRideBigInt(0), toRideBigInt(0), toRideBigInt(0))}, false, toRideBigInt(0)},
 		{[]rideType{toRideList(toRideBigInt(0), toRideBigInt(1), toRideBigInt(1), toRideBigInt(1), toRideBigInt(1), toRideBigInt(2), toRideBigInt(3))}, false, toRideBigInt(1)},
-		{[]rideType{toRideList(rideBigInt{v: rideMath.MaxBigInt}, rideBigInt{v: rideMath.MinBigInt}, toRideBigInt(0), toRideBigInt(-10), toRideBigInt(10))}, false, toRideBigInt(0)},
-		{[]rideType{toRideList(toRideBigInt(0))}, true, nil},
+		{[]rideType{toRideList(maxBI, minBI, toRideBigInt(0), toRideBigInt(-10), toRideBigInt(10))}, false, toRideBigInt(0)},
+		{[]rideType{toRideList(toRideBigInt(3), toRideBigInt(-8))}, false, toRideBigInt(-3)},
+		{[]rideType{toRideList(toRideBigInt(-4), toRideBigInt(-1), toRideBigInt(-3), toRideBigInt(-2))}, false,
+			toRideBigInt(-3)},
+		{[]rideType{toRideList(maxBI, maxBI)}, false, maxBI},
+		{[]rideType{toRideList(minBI, minBI)}, false, minBI},
+		{[]rideType{toRideList(maxBI, minBI)}, false, toRideBigInt(-1)},
+		{[]rideType{toRideList(toRideBigInt(0))}, false, toRideBigInt(0)},
+		{[]rideType{toRideList(maxBI)}, false, maxBI},
 		{[]rideType{toRideList(toRideBigInt(0)), rideInt(1)}, true, nil},
 		{[]rideType{toRideList()}, true, nil},
 		{[]rideType{toRideBigInt(0)}, true, nil},
 		{[]rideType{}, true, nil},
 	} {
-		r, err := medianListBigInt(nil, test.args...)
-		if test.fail {
-			assert.Error(t, err)
-		} else {
+		t.Run(fmt.Sprintf("%d", i), func(t *testing.T) {
+			r, err := medianListBigInt(nil, test.args...)
+			if test.fail {
+				assert.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				assert.True(t, test.r.eq(r), fmt.Sprintf("%s != %s", test.r, r))
+			}
+		})
+	}
+}
+
+func TestMedianListBigIntDoesNotMutateArguments(t *testing.T) {
+	for i, values := range [][]*big.Int{
+		{big.NewInt(4), big.NewInt(1), big.NewInt(3), big.NewInt(2)},
+		{big.NewInt(-4), big.NewInt(-1), big.NewInt(-3), big.NewInt(-2)},
+		{big.NewInt(3), big.NewInt(-8)},
+		{new(big.Int).Set(rideMath.MaxBigInt), new(big.Int).Set(rideMath.MaxBigInt)},
+		{new(big.Int).Set(rideMath.MaxBigInt), new(big.Int).Set(rideMath.MinBigInt)},
+		{big.NewInt(5), big.NewInt(-7), big.NewInt(1)},
+		{big.NewInt(7)},
+	} {
+		t.Run(fmt.Sprintf("%d", i), func(t *testing.T) {
+			list := make(rideList, len(values))
+			expected := make([]*big.Int, len(values))
+			for j, v := range values {
+				list[j] = rideBigInt{v: v}
+				expected[j] = new(big.Int).Set(v)
+			}
+			_, err := medianListBigInt(nil, list)
 			require.NoError(t, err)
-			assert.True(t, test.r.eq(r), fmt.Sprintf("%s != %s", test.r, r))
+			for j := range list {
+				item, ok := list[j].(rideBigInt)
+				require.True(t, ok)
+				assert.Same(t, values[j], item.v, "list item %d was replaced", j)
+				assert.Zero(t, expected[j].Cmp(item.v), "list item %d was mutated: %s != %s", j, expected[j], item.v)
+			}
+		})
+	}
+}
+
+func TestMedianListBigIntSizeBounds(t *testing.T) {
+	r, err := medianListBigInt(nil, bigIntList(maxListSize))
+	require.NoError(t, err)
+	assert.NotNil(t, r)
+	_, err = medianListBigInt(nil, bigIntList(maxListSize+1))
+	assert.EqualError(t, err, fmt.Sprintf("medianListBigInt: invalid list size %d", maxListSize+1))
+}
+
+// referenceMedianBigInt sorts a copy of values and returns the middle element for odd sizes
+// or floor((a + b) / 2) of the two middle elements for even sizes.
+func referenceMedianBigInt(values []*big.Int) *big.Int {
+	items := slices.Clone(values)
+	slices.SortFunc(items, (*big.Int).Cmp)
+	half := len(items) / 2
+	if len(items)%2 == 1 {
+		return items[half]
+	}
+	// Rsh on big.Int rounds towards negative infinity, giving floor((a + b) / 2).
+	return new(big.Int).Rsh(new(big.Int).Add(items[half-1], items[half]), 1)
+}
+
+func TestMedianListBigIntMatchesReference(t *testing.T) {
+	rnd := rand.New(rand.NewPCG(3, 4)) // nosemgrep: go.lang.security.audit.crypto.math_random.math-random-used
+	// randomBigInt returns a value in [-(2^511 - 1), 2^511 - 1], within the BigInt bounds.
+	randomBigInt := func() *big.Int {
+		buf := make([]byte, 64)
+		for i := range buf {
+			buf[i] = byte(rnd.UintN(256))
 		}
+		v := new(big.Int).Rsh(new(big.Int).SetBytes(buf), 1)
+		if rnd.IntN(2) == 0 {
+			v.Neg(v)
+		}
+		return v
+	}
+	gens := map[string]func() *big.Int{
+		"small": func() *big.Int { return big.NewInt(rnd.Int64N(21) - 10) },
+		"full":  randomBigInt,
+		"extremes": func() *big.Int {
+			return new(big.Int).Set([]*big.Int{rideMath.MinBigInt, rideMath.MaxBigInt, big.NewInt(-1), big.NewInt(0),
+				big.NewInt(1)}[rnd.IntN(5)])
+		},
+	}
+	for name, gen := range gens {
+		for _, size := range []int{1, 2, 3, 4, 5, 10, 11, 100, 999, maxListSize} {
+			values := make([]*big.Int, size)
+			list := make(rideList, size)
+			for i := range values {
+				values[i] = gen()
+				list[i] = rideBigInt{v: values[i]}
+			}
+			expected := referenceMedianBigInt(values)
+			r, err := medianListBigInt(nil, list)
+			require.NoError(t, err)
+			res, ok := r.(rideBigInt)
+			require.True(t, ok)
+			assert.Zero(t, expected.Cmp(res.v), "median %s/%d: expected %s, got %s", name, size, expected, res.v)
+		}
+	}
+}
+
+func TestMedianListBigIntInScript(t *testing.T) {
+	const scriptTmpl = `
+		{-# STDLIB_VERSION %d #-}
+		{-# CONTENT_TYPE EXPRESSION #-}
+		{-# SCRIPT_TYPE ACCOUNT #-}
+		median([toBigInt(1), toBigInt(2), toBigInt(3), toBigInt(4)]) == toBigInt(2) &&
+		median([toBigInt(3), toBigInt(-8)]) == toBigInt(-3) &&
+		median([toBigInt(-4), toBigInt(-1), toBigInt(-3), toBigInt(-2)]) == toBigInt(-3) &&
+		median([toBigInt(5), toBigInt(-7), toBigInt(1)]) == toBigInt(1) &&
+		median([toBigInt(7)]) == toBigInt(7)`
+	for v := ast.LibV5; v <= ast.CurrentMaxLibraryVersion(); v++ {
+		t.Run(fmt.Sprintf("libV%d", v), func(t *testing.T) {
+			tree, errs := ridec.CompileToTree(fmt.Sprintf(scriptTmpl, v))
+			require.NoError(t, stderrs.Join(errs...))
+			require.Equal(t, v, tree.LibVersion)
+			env := newTestEnv(t).withLibVersion(v).withComplexityLimit(10_000).toEnv()
+			r, err := CallVerifier(env, tree)
+			require.NoError(t, err)
+			assert.True(t, r.Result())
+		})
 	}
 }
 

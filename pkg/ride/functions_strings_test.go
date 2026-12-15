@@ -10,6 +10,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+
+	"github.com/wavesplatform/gowaves/pkg/proto"
 )
 
 func TestConcatStrings(t *testing.T) {
@@ -22,6 +24,14 @@ func TestConcatStrings(t *testing.T) {
 		{[]rideType{rideString("abc"), rideString("")}, false, rideString("abc")},
 		{[]rideType{rideString(""), rideString("def")}, false, rideString("def")},
 		{[]rideType{rideString(""), rideString("")}, false, rideString("")},
+		// The result is limited to 32,767 bytes, as in Scala.
+		{[]rideType{rideString(strings.Repeat("a", 32766)), rideString("b")}, false,
+			rideString(strings.Repeat("a", 32766) + "b")},
+		{[]rideType{rideString(strings.Repeat("a", 32767)), rideString("b")}, true, nil},
+		// The limit is in bytes: 10,922 three-byte runes plus "b" are 32,767 bytes, plus "bb" are 32,768.
+		{[]rideType{rideString(strings.Repeat("冬", 10922)), rideString("b")}, false,
+			rideString(strings.Repeat("冬", 10922) + "b")},
+		{[]rideType{rideString(strings.Repeat("冬", 10922)), rideString("bb")}, true, nil},
 		{[]rideType{rideString("abc")}, true, nil},
 		{[]rideType{rideString("abc"), rideInt(0)}, true, nil},
 		{[]rideType{rideString("abc"), rideString("def"), rideString("ghi")}, true, nil},
@@ -581,6 +591,11 @@ func TestMkStringLoose(t *testing.T) {
 		{[]rideType{rideString("1"), rideString("2"), rideString("3")}, ",", 3, 5, false, "1,2,3"},
 		{[]rideType{rideString("1"), rideString("2"), rideString("3")}, ",", 2, 5, true, ""},
 		{[]rideType{rideString("1"), rideString("2"), rideString("3")}, ",", 3, 3, true, ""},
+		{[]rideType{rideString("abcd")}, "", 5, 4, false, "abcd"},
+		{[]rideType{rideString("abcd")}, ",,", 5, 4, false, "abcd"},
+		{[]rideType{rideString("abcde")}, "", 5, 4, true, ""},
+		{[]rideType{rideString("abcde")}, ",", 5, 4, true, ""},
+		{[]rideType{rideInt(12345)}, ",", 5, 4, true, ""},
 	} {
 		r, err := mkString(test.list, test.sep, test.size, test.len, looseStringList)
 		if test.fail {
@@ -677,6 +692,97 @@ func TestMakeString(t *testing.T) {
 			assert.Equal(t, test.r, r)
 		}
 	}
+}
+
+func TestMakeStringSingleElementLimit(t *testing.T) {
+	type mkStringFunc func(environment, ...rideType) (rideType, error)
+	for _, fn := range []struct {
+		name   string
+		f      mkStringFunc
+		prefix string
+		limit  int
+	}{
+		{"makeStringV6", makeStringV6, "makeStringV6", makeStringV6ResultLengthLimit},
+		{"makeString2C", makeString2C, "makeString", makeString2CResultLengthLimit},
+		{"makeString11C", makeString11C, "makeString", makeString11CResultLengthLimit},
+	} {
+		atLimit := strings.Repeat("x", fn.limit)
+		overLimit := strings.Repeat("x", fn.limit+1)
+		for _, test := range []struct {
+			name string
+			list rideList
+			sep  string
+			fail bool
+			r    rideType
+		}{
+			{"at_limit_empty_sep", rideList{rideString(atLimit)}, "", false, rideString(atLimit)},
+			{"at_limit_non_empty_sep", rideList{rideString(atLimit)}, ",,,", false, rideString(atLimit)},
+			{"over_limit_empty_sep", rideList{rideString(overLimit)}, "", true, nil},
+			{"over_limit_non_empty_sep", rideList{rideString(overLimit)}, ",", true, nil},
+			{"empty_list", rideList{}, ",", false, rideString("")},
+		} {
+			t.Run(fn.name+"/"+test.name, func(t *testing.T) {
+				r, err := fn.f(nil, test.list, rideString(test.sep))
+				if test.fail {
+					// The separator must not be counted for a single element.
+					assert.EqualError(t, err, fmt.Sprintf("%s: result length %d exceeds maximum allowed %d",
+						fn.prefix, fn.limit+1, fn.limit))
+				} else {
+					require.NoError(t, err)
+					assert.Equal(t, test.r, r)
+				}
+			})
+		}
+	}
+	// V4/V5 makeString accepts a single string of the maximum Ride string size.
+	t.Run("makeString/single_max_string", func(t *testing.T) {
+		s := strings.Repeat("x", proto.MaxDataEntryValueSize)
+		r, err := makeString(nil, rideList{rideString(s)}, rideString(","))
+		require.NoError(t, err)
+		assert.Equal(t, rideString(s), r)
+	})
+	// V4/V5 makeString limit is 32,767 bytes (Scala DataEntryValueMax), not 32,768.
+	t.Run("makeString/joined_over_limit", func(t *testing.T) {
+		list := rideList{rideString(strings.Repeat("x", 16384)), rideString(strings.Repeat("x", 16383))}
+		_, err := makeString(nil, list, rideString(","))
+		assert.EqualError(t, err, "makeString: result length 32768 exceeds maximum allowed 32767")
+		r, err := makeString(nil, list, rideString(""))
+		require.NoError(t, err)
+		rs, ok := r.(rideString)
+		require.True(t, ok)
+		assert.Len(t, string(rs), 32767)
+	})
+}
+
+func TestMakeStringSeparatorLength(t *testing.T) {
+	// Scala measures the separator with String.length (UTF-16 code units), elements in UTF-8 bytes.
+	a := rideString(strings.Repeat("a", 250))
+	b := rideString(strings.Repeat("b", 249))
+	t.Run("two_byte_separator_at_limit", func(t *testing.T) {
+		r, err := makeStringV6(nil, rideList{a, b}, rideString("ä"))
+		require.NoError(t, err)
+		assert.Equal(t, rideString(string(a)+"ä"+string(b)), r)
+	})
+	t.Run("two_byte_separator_over_limit", func(t *testing.T) {
+		_, err := makeStringV6(nil, rideList{a, b, rideString("c")}, rideString("ä"))
+		assert.EqualError(t, err, "makeStringV6: result length 502 exceeds maximum allowed 500")
+	})
+	t.Run("surrogate_pair_separator", func(t *testing.T) {
+		// U+1F600 is 4 bytes in UTF-8 and 2 code units in UTF-16.
+		_, err := makeStringV6(nil, rideList{a, rideString(strings.Repeat("b", 248))}, rideString("\U0001F600"))
+		require.NoError(t, err)
+		_, err = makeStringV6(nil, rideList{a, b}, rideString("\U0001F600"))
+		assert.EqualError(t, err, "makeStringV6: result length 501 exceeds maximum allowed 500")
+	})
+	t.Run("result_bytes_over_max_string_size", func(t *testing.T) {
+		// The UTF-16 length fits the limit, but the joined string is longer than a Ride string can be.
+		list := rideList{rideString(strings.Repeat("x", 16000)), rideString(strings.Repeat("y", 16000))}
+		sep := rideString(strings.Repeat("ä", 700)) // 700 code units, 1400 bytes.
+		for _, f := range []func(environment, ...rideType) (rideType, error){makeString, makeString11C} {
+			_, err := f(nil, list, sep)
+			assert.EqualError(t, err, "makeString: result size 33400 bytes exceeds maximum allowed 32767")
+		}
+	})
 }
 
 func TestContains(t *testing.T) {
@@ -781,6 +887,115 @@ func TestReplaceAll(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, test.r, r)
 			}
+		})
+	}
+}
+
+func TestReplaceAllResultLimit(t *testing.T) {
+	const limit = proto.MaxDataEntryValueSize // Scala DataEntryValueMax, 32,767 bytes.
+	rep := strings.Repeat
+	for _, test := range []struct {
+		name     string
+		s, o, n  string
+		fail     bool
+		expected string
+	}{
+		{"at_limit", rep("a", 100) + "x", "x", rep("b", limit-100), false,
+			rep("a", 100) + rep("b", limit-100)},
+		{"over_limit_by_one", rep("a", 100) + "x", "x", rep("b", limit-99), true, ""},
+		{"100_max_replacements", rep("x", 100), "x", rep("b", limit), true, ""},
+		{"empty_target_at_limit", rep("a", 16383), "", "B", false,
+			"B" + strings.Join(strings.Split(rep("a", 16383), ""), "B") + "B"},
+		{"empty_target_over_limit", rep("a", 16384), "", "B", true, ""},
+		{"shrinking_replacement", rep("xy", 16383) + "x", "xy", "z", false, rep("z", 16383) + "x"},
+		{"target_not_found", rep("a", limit), "zzz", rep("b", limit), false, rep("a", limit)},
+		// The limit is in bytes: 10,923 three-byte runes are 32,769 bytes.
+		{"multibyte_at_limit", rep("x", 10922) + "a", "x", "冬", false, rep("冬", 10922) + "a"},
+		{"multibyte_over_limit", rep("x", 10923), "x", "冬", true, ""},
+		// With an empty target the number of insertions is the rune count + 1, not the byte length + 1:
+		// 8,191 three-byte runes (24,573 bytes) plus 8,192 insertions are 32,765 bytes.
+		{"empty_target_multibyte_source_at_limit", rep("冬", 8191), "", "B", false,
+			"B" + strings.Join(strings.Split(rep("冬", 8191), ""), "B") + "B"},
+		{"empty_target_multibyte_source_over_limit", rep("冬", 8192), "", "B", true, ""},
+		// Unlike replaceFirst, Scala always wraps the replaceAll result in CONST_STRING, so a source over the
+		// limit (possible for strings created without the reduced limit) fails even if the target is not found.
+		{"target_not_found_source_over_limit", rep("a", limit+1), "x", "b", true, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			r, err := replaceAll(nil, rideString(test.s), rideString(test.o), rideString(test.n))
+			if test.fail {
+				assert.ErrorContains(t, err, "replaceAll: length of result")
+				assert.Nil(t, r)
+				return
+			}
+			require.NoError(t, err)
+			rs, ok := r.(rideString)
+			require.True(t, ok)
+			assert.LessOrEqual(t, len(rs), limit)
+			assert.Equal(t, rideString(test.expected), rs)
+		})
+	}
+}
+
+func TestReplaceFirstResultLimit(t *testing.T) {
+	const limit = proto.MaxDataEntryValueSize // Scala DataEntryValueMax, 32,767 bytes.
+	rep := strings.Repeat
+	for _, test := range []struct {
+		name     string
+		s, o, n  string
+		fail     bool
+		expected string
+	}{
+		{"at_limit", "x" + rep("a", limit-2), "x", "bb", false, "bb" + rep("a", limit-2)},
+		{"over_limit_by_one", "x" + rep("a", limit-2), "x", "bbb", true, ""},
+		{"max_replacement_over_limit", "ax", "x", rep("b", limit), true, ""},
+		{"target_not_found_large_replacement", rep("a", limit), "x", rep("b", limit), false, rep("a", limit)},
+		{"empty_target_prepends_at_limit", rep("a", limit-1), "", "B", false, "B" + rep("a", limit-1)},
+		{"empty_target_prepends_over_limit", rep("a", limit), "", "B", true, ""},
+		// The limit is in bytes: 10,922 three-byte runes are 32,766 bytes.
+		{"multibyte_at_limit", rep("冬", 10922), "冬", "冬a", false, "冬a" + rep("冬", 10921)},
+		{"multibyte_over_limit", rep("冬", 10922), "冬", "冬ab", true, ""},
+		// Scala returns the source unchanged if the target is not found, even if the source is over the limit
+		// (possible for strings created without the reduced limit).
+		{"target_not_found_source_over_limit", rep("a", limit+1), "x", "b", false, rep("a", limit+1)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			r, err := replaceFirst(nil, rideString(test.s), rideString(test.o), rideString(test.n))
+			if test.fail {
+				assert.ErrorContains(t, err, "replaceFirst: length of result")
+				assert.Nil(t, r)
+				return
+			}
+			require.NoError(t, err)
+			rs, ok := r.(rideString)
+			require.True(t, ok)
+			assert.Equal(t, rideString(test.expected), rs)
+		})
+	}
+}
+
+func TestReplaceResultLength(t *testing.T) {
+	for _, test := range []struct {
+		name                    string
+		sLen, count, oLen, nLen int
+		expected                int
+		ok                      bool
+	}{
+		{"no_occurrences", 10, 0, 3, 100, 10, true},
+		{"same_length", 10, 2, 3, 3, 10, true},
+		{"shrinking", 10, 2, 3, 1, 6, true},
+		{"shrinking_to_empty", 9, 3, 3, 0, 0, true},
+		{"growing", 10, 2, 1, 4, 16, true},
+		{"empty_target", 5, 6, 0, 1, 11, true},
+		{"exactly_max_int", math.MaxInt - 2, 1, 0, 2, math.MaxInt, true},
+		{"overflow_by_one", math.MaxInt - 1, 1, 0, 2, 0, false},
+		{"overflow_by_count", 0, math.MaxInt/2 + 1, 0, 2, 0, false},
+		{"exactly_max_int_by_count", 1, math.MaxInt / 2, 0, 2, math.MaxInt, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			l, ok := replaceResultLength(test.sLen, test.count, test.oLen, test.nLen)
+			assert.Equal(t, test.ok, ok)
+			assert.Equal(t, test.expected, l)
 		})
 	}
 }

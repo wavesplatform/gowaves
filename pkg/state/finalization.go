@@ -144,6 +144,19 @@ func (f *finality) lastFinalizedHeight(height proto.Height) (proto.Height, error
 	return max(stored, calculated), nil
 }
 
+// canonicalBlockID returns the ID of the block at the given height of the current (newest) chain.
+// An error is returned if there is no block at the height.
+func (f *finality) canonicalBlockID(height proto.Height) (proto.BlockID, error) {
+	if height < 1 {
+		return proto.BlockID{}, fmt.Errorf("no block at height %d", height)
+	}
+	id, err := f.rw.newestBlockIDByHeight(height)
+	if err != nil {
+		return proto.BlockID{}, fmt.Errorf("no block at height %d: %w", height, err)
+	}
+	return id, nil
+}
+
 func (f *finality) buildLocalEndorsementMessage(
 	height proto.Height, parentID proto.BlockID,
 ) (proto.EndorsementCryptoMessage, error) {

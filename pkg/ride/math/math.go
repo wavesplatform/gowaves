@@ -304,7 +304,41 @@ func FloorDiv(x, y int64) int64 {
 	return r
 }
 
-func FloorDivBigInt(x, y *big.Int) *big.Int {
+// FloorAverage returns floor((x + y) / 2), the average of x and y rounded towards negative infinity.
+// It is a port of the overflow-safe averaging used by Scala's BaseGlobal.median, and it is used to compute
+// the median of an even-length list of Int values.
+//
+// If x and y have the same sign, their difference fits into int64, so the result is abs(hi-lo)/2 + lo,
+// where lo is the smaller value. Otherwise, the sum x + y cannot overflow and is divided by 2 with flooring.
+func FloorAverage(x, y int64) int64 {
+	if sign(x) == sign(y) {
+		lo, hi := x, y
+		if lo > hi {
+			lo, hi = hi, lo
+		}
+		return (hi-lo)/2 + lo
+	}
+	return FloorDiv(x+y, 2)
+}
+
+func sign(x int64) int {
+	switch {
+	case x > 0:
+		return 1
+	case x < 0:
+		return -1
+	default:
+		return 0
+	}
+}
+
+// FloorAverageBigInt returns floor((x + y) / 2), the average of x and y rounded towards negative infinity.
+// It is a port of the overflow-safe averaging used by Scala's BaseGlobal.median, and it is used to compute
+// the median of an even-length list of BigInt values.
+//
+// FloorAverageBigInt uses x and y as scratch space: both arguments are modified and the result may share
+// memory with one of them. Callers must pass values they own, for example copies made with new(big.Int).Set.
+func FloorAverageBigInt(x, y *big.Int) *big.Int {
 	var r *big.Int
 	if x.Sign() == y.Sign() {
 		if x.Cmp(y) < 0 {

@@ -23,6 +23,15 @@ type Payload interface {
 	ReadFrom(r io.Reader) (int64, error)
 }
 
+// maxInitialListCapacity caps the initial capacity of slices allocated by list payload readers.
+// The element count comes from the peer and can't be trusted, so readers start with at most this
+// capacity and grow the slice only as elements are actually read.
+const maxInitialListCapacity = 1024
+
+func initialListCapacity(l U32) int {
+	return int(min(l, maxInitialListCapacity))
+}
+
 type U32 uint32
 
 func (a U32) WriteTo(w io.Writer) (int64, error) {
@@ -157,14 +166,14 @@ func (p *Signatures) ReadFrom(r io.Reader) (int64, error) {
 	if err != nil {
 		return n, err
 	}
-	s := make([]crypto.Signature, l)
-	for i := range s {
+	s := make([]crypto.Signature, 0, initialListCapacity(l))
+	for range l {
 		sp := signaturePayload{}
 		n1, rErr := sp.ReadFrom(r)
 		if rErr != nil {
 			return n + n1, rErr
 		}
-		s[i] = crypto.Signature(sp)
+		s = append(s, crypto.Signature(sp))
 		n += n1
 	}
 	*p = s
@@ -216,8 +225,8 @@ func (p *BlockIDsPayload) ReadFrom(r io.Reader) (int64, error) {
 	if err != nil {
 		return n, err
 	}
-	ids := make([]BlockID, l)
-	for i := range ids {
+	ids := make([]BlockID, 0, initialListCapacity(l))
+	for range l {
 		var idSize [1]byte
 		n1, rErr := io.ReadFull(r, idSize[:])
 		if rErr != nil {
@@ -237,7 +246,7 @@ func (p *BlockIDsPayload) ReadFrom(r io.Reader) (int64, error) {
 		if rErr != nil {
 			return n + n2, rErr
 		}
-		ids[i] = id
+		ids = append(ids, id)
 		n += n2
 	}
 	*p = ids
@@ -292,14 +301,14 @@ func (p *PeerInfos) ReadFrom(r io.Reader) (int64, error) {
 	if err != nil {
 		return n, err
 	}
-	ps := make([]PeerInfo, l)
-	for i := range ps {
+	ps := make([]PeerInfo, 0, initialListCapacity(l))
+	for range l {
 		info := PeerInfo{}
 		n1, rErr := info.ReadFrom(r)
 		if rErr != nil {
 			return n + n1, rErr
 		}
-		ps[i] = info
+		ps = append(ps, info)
 		n += n1
 	}
 	*p = ps

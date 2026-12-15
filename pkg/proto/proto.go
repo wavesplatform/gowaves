@@ -106,11 +106,16 @@ func ParseMessage(data []byte, contentID PeerMessageID, name string, f func(payl
 	if vErr := h.Validate(contentID); vErr != nil {
 		return fmt.Errorf("%s: %w", name, vErr)
 	}
-	if exp, act := int(h.Length+msgLenSize), len(data); act < exp { // Add the length of the MSG_LEN field itself.
+	// Add the length of the MSG_LEN field itself, in uint64 to avoid wrapping around.
+	if exp, act := uint64(h.Length)+uint64(msgLenSize), uint64(len(data)); act < exp {
 		return fmt.Errorf("%s: expected data at least %d, found %d", name, exp, act)
 	}
 	if h.payloadLength > 0 {
-		if fErr := f(data[headerSizeWithPayload : headerSizeWithPayload+h.payloadLength]); fErr != nil {
+		payload, pErr := payloadOf(data, h)
+		if pErr != nil {
+			return fmt.Errorf("%s: %w", name, pErr)
+		}
+		if fErr := f(payload); fErr != nil {
 			return fmt.Errorf("%s: payload error: %w", name, fErr)
 		}
 	}
@@ -278,8 +283,9 @@ func (h *Header) Validate(contentID PeerMessageID) error {
 		return fmt.Errorf("invalid header: wrong ContentID: want %x, have %x", contentID, h.ContentID)
 	}
 	// h.Length is the length of the message after the MSG_LEN field itself. So, we need to add 4 bytes to check
-	// the total length of the message
-	if exp := h.HeaderLength() + h.payloadLength - msgLenSize; h.Length != exp {
+	// the total length of the message. The sum is computed in uint64, so a payload length close to math.MaxUint32
+	// can't wrap around to a small value that matches h.Length.
+	if exp := uint64(h.HeaderLength()) + uint64(h.payloadLength) - uint64(msgLenSize); uint64(h.Length) != exp {
 		return fmt.Errorf("invalid header: incorrect message length in header (%d), expected  %d", h.Length, exp)
 	}
 	return nil
@@ -401,6 +407,20 @@ func (h *Header) Copy(data []byte) (int, error) {
 
 func (h *Header) PayloadLength() uint32 {
 	return h.payloadLength
+}
+
+// payloadOf returns the payload of the message frame described by the header h.
+// It fails if data is shorter than the full header (with checksum) plus the declared payload length,
+// so that no slice bounds panic can happen and bytes past the frame are never read as payload.
+// The returned slice has its capacity limited to the payload length.
+func payloadOf(data []byte, h Header) ([]byte, error) {
+	start := uint64(headerSizeWithPayload)
+	end := start + uint64(h.payloadLength) // no overflow: both operands fit in uint32
+	if l := uint64(len(data)); l < end {
+		return nil, fmt.Errorf("message frame is too short: %d bytes, expected at least %d bytes (header %d + payload %d)",
+			l, end, start, h.payloadLength)
+	}
+	return data[start:end:end], nil
 }
 
 // Version represents the version of the protocol
@@ -1126,10 +1146,10 @@ func (m *PeersMessage) UnmarshalBinary(data []byte) error {
 	if err := header.UnmarshalBinary(data); err != nil {
 		return err
 	}
-	if uint32(len(data)) < maxHeaderLength {
-		return errors.New("PeersMessage UnmarshalBinary: invalid data size")
+	data, err := payloadOf(data, header)
+	if err != nil {
+		return errors.Wrap(err, "PeersMessage UnmarshalBinary")
 	}
-	data = data[maxHeaderLength:]
 	if len(data) < 4 {
 		return errors.New("peers message has insufficient length")
 	}
@@ -1208,7 +1228,10 @@ func (m *GetSignaturesMessage) UnmarshalBinary(data []byte) error {
 	if h.ContentID != ContentIDGetSignatures {
 		return fmt.Errorf("wrong ContentID in Header: %x", h.ContentID)
 	}
-	data = data[17:]
+	data, err := payloadOf(data, h)
+	if err != nil {
+		return errors.Wrap(err, "GetSignaturesMessage UnmarshalBinary")
+	}
 	if len(data) < 4 {
 		return fmt.Errorf("message too short %v", len(data))
 	}
@@ -1293,7 +1316,10 @@ func (m *SignaturesMessage) UnmarshalBinary(data []byte) error {
 	if h.ContentID != ContentIDSignatures {
 		return fmt.Errorf("wrong ContentID in Header: %x", h.ContentID)
 	}
-	data = data[17:]
+	data, err := payloadOf(data, h)
+	if err != nil {
+		return errors.Wrap(err, "SignaturesMessage UnmarshalBinary")
+	}
 	if len(data) < 4 {
 		return fmt.Errorf("message too short %v", len(data))
 	}
@@ -1429,11 +1455,11 @@ func (m *BlockMessage) UnmarshalBinary(data []byte) error {
 		return fmt.Errorf("wrong ContentID in Header: %x", h.ContentID)
 	}
 
-	if common.SafeIntToUint32(len(data)) < headerSizeWithPayload+h.payloadLength {
-		return errors.New("BlockMessage UnmarshalBinary: invalid data size")
+	payload, err := payloadOf(data, h)
+	if err != nil {
+		return fmt.Errorf("BlockMessage UnmarshalBinary: %w", err)
 	}
-	m.BlockBytes = make([]byte, h.payloadLength)
-	copy(m.BlockBytes, data[headerSizeWithPayload:headerSizeWithPayload+h.payloadLength])
+	m.BlockBytes = bytes.Clone(payload)
 
 	return nil
 }
@@ -1490,11 +1516,11 @@ func (m *ScoreMessage) UnmarshalBinary(data []byte) error {
 		return fmt.Errorf("wrong ContentID in Header: %x", h.ContentID)
 	}
 
-	if common.SafeIntToUint32(len(data)) < 17+h.payloadLength {
-		return errors.New("invalid data size")
+	payload, err := payloadOf(data, h)
+	if err != nil {
+		return err
 	}
-	m.Score = make([]byte, h.payloadLength)
-	copy(m.Score, data[17:17+h.payloadLength])
+	m.Score = bytes.Clone(payload)
 	return nil
 }
 
@@ -1546,12 +1572,11 @@ func (m *TransactionMessage) UnmarshalBinary(data []byte) error {
 	if h.ContentID != ContentIDTransaction {
 		return fmt.Errorf("wrong ContentID in Header: %x", h.ContentID)
 	}
-	// TODO check max length
-	if common.SafeIntToUint32(len(data)) < maxHeaderLength+h.payloadLength {
-		return errors.New("invalid data size")
+	payload, err := payloadOf(data, h)
+	if err != nil {
+		return err
 	}
-	m.Transaction = make([]byte, h.payloadLength)
-	copy(m.Transaction, data[maxHeaderLength:maxHeaderLength+h.payloadLength])
+	m.Transaction = bytes.Clone(payload)
 	dig, err := crypto.FastHash(m.Transaction)
 	if err != nil {
 		return err
@@ -1615,11 +1640,11 @@ func (m *PBBlockMessage) UnmarshalBinary(data []byte) error {
 		return fmt.Errorf("wrong ContentID in Header: %x", h.ContentID)
 	}
 
-	m.PBBlockBytes = make([]byte, h.payloadLength)
-	if common.SafeIntToUint32(len(data)) < 17+h.payloadLength {
-		return errors.New("PBBlockMessage UnmarshalBinary: invalid data size")
+	payload, err := payloadOf(data, h)
+	if err != nil {
+		return fmt.Errorf("PBBlockMessage UnmarshalBinary: %w", err)
 	}
-	copy(m.PBBlockBytes, data[17:17+h.payloadLength])
+	m.PBBlockBytes = bytes.Clone(payload)
 
 	return nil
 }
@@ -1672,12 +1697,11 @@ func (m *PBTransactionMessage) UnmarshalBinary(data []byte) error {
 	if h.ContentID != ContentIDPBTransaction {
 		return fmt.Errorf("wrong ContentID in Header: %x", h.ContentID)
 	}
-	// TODO check max length
-	m.Transaction = make([]byte, h.payloadLength)
-	if common.SafeIntToUint32(len(data)) < maxHeaderLength+h.payloadLength {
-		return errors.New("PBTransactionMessage UnmarshalBinary: invalid data size")
+	payload, err := payloadOf(data, h)
+	if err != nil {
+		return fmt.Errorf("PBTransactionMessage UnmarshalBinary: %w", err)
 	}
-	copy(m.Transaction, data[maxHeaderLength:maxHeaderLength+h.payloadLength])
+	m.Transaction = bytes.Clone(payload)
 	dig, err := crypto.FastHash(m.Transaction)
 	if err != nil {
 		return err
@@ -1774,7 +1798,7 @@ func (m *GetBlockIDsMessage) UnmarshalBinary(data []byte) error {
 	if err != nil {
 		return fmt.Errorf("GetBlockIDsMessage UnmarshalBinary: %w", err)
 	}
-	if l < headerSizeWithoutPayload {
+	if l < headerSizeWithPayload {
 		return errors.New("GetBlockIDsMessage UnmarshalBinary: invalid data size")
 	}
 	var h Header
@@ -1784,8 +1808,11 @@ func (m *GetBlockIDsMessage) UnmarshalBinary(data []byte) error {
 	if vErr := h.Validate(ContentIDGetBlockIDs); vErr != nil {
 		return fmt.Errorf("GetBlockIDsMessage UnmarshalBinary: %w", vErr)
 	}
-	data = data[headerSizeWithPayload:]
-	m.Blocks, err = unmarshalBlockIDs(data)
+	payload, err := payloadOf(data, h)
+	if err != nil {
+		return fmt.Errorf("GetBlockIDsMessage UnmarshalBinary: %w", err)
+	}
+	m.Blocks, err = unmarshalBlockIDs(payload)
 	if err != nil {
 		return fmt.Errorf("GetBlockIDsMessage UnmarshalBinary: %w", err)
 	}
@@ -1858,8 +1885,11 @@ func (m *BlockIDsMessage) UnmarshalBinary(data []byte) error {
 	if vErr := h.Validate(ContentIDBlockIDs); vErr != nil {
 		return fmt.Errorf("BlockIDsMessage UnmarshalBinary: %w", vErr)
 	}
-	data = data[headerSizeWithPayload:]
-	m.Blocks, err = unmarshalBlockIDs(data)
+	payload, err := payloadOf(data, h)
+	if err != nil {
+		return fmt.Errorf("BlockIDsMessage UnmarshalBinary: %w", err)
+	}
+	m.Blocks, err = unmarshalBlockIDs(payload)
 	if err != nil {
 		return fmt.Errorf("BlockIDsMessage UnmarshalBinary: %w", err)
 	}
@@ -1963,8 +1993,11 @@ func (m *BlockSnapshotMessage) UnmarshalBinary(data []byte) error {
 	if h.ContentID != ContentIDBlockSnapshot {
 		return fmt.Errorf("wrong ContentID in Header: %x", h.ContentID)
 	}
-	m.Bytes = make([]byte, h.payloadLength)
-	copy(m.Bytes, data[maxHeaderLength:maxHeaderLength+h.payloadLength])
+	payload, err := payloadOf(data, h)
+	if err != nil {
+		return fmt.Errorf("BlockSnapshotMessage UnmarshalBinary: %w", err)
+	}
+	m.Bytes = bytes.Clone(payload)
 	return nil
 }
 
@@ -2025,8 +2058,11 @@ func (m *MicroBlockSnapshotMessage) UnmarshalBinary(data []byte) error {
 	if h.ContentID != ContentIDMicroBlockSnapshot {
 		return fmt.Errorf("wrong ContentID in Header: %x", h.ContentID)
 	}
-	m.Bytes = make([]byte, h.payloadLength)
-	copy(m.Bytes, data[maxHeaderLength:maxHeaderLength+h.payloadLength])
+	payload, err := payloadOf(data, h)
+	if err != nil {
+		return fmt.Errorf("MicroBlockSnapshotMessage UnmarshalBinary: %w", err)
+	}
+	m.Bytes = bytes.Clone(payload)
 	return nil
 }
 
@@ -2212,6 +2248,12 @@ func unmarshalBlockIDs(data []byte) ([]BlockID, error) {
 	data = data[uint32Size:]
 	pos := 0
 	dl := len(data)
+	// Each encoded block ID is one length byte followed by at least crypto.DigestSize bytes.
+	// Reject the count before allocating, so a peer cannot request a huge slice with a tiny payload.
+	const minEncodedBlockIDSize = 1 + crypto.DigestSize
+	if uint64(count)*minEncodedBlockIDSize > uint64(dl) {
+		return nil, fmt.Errorf("message too short: block IDs count %d exceeds payload of %d bytes", count, dl)
+	}
 	ids := make([]BlockID, count)
 	for i := range count {
 		if pos+1 > dl {
@@ -2262,11 +2304,11 @@ func (m *EndorseBlockMessage) UnmarshalBinary(data []byte) error {
 	if h.ContentID != ContentIDEndorseBlock {
 		return fmt.Errorf("wrong ContentID in Header: %x", h.ContentID)
 	}
-	if common.SafeIntToUint32(len(data)) < maxHeaderLength+h.payloadLength {
-		return errors.New("EndorseBlockMessage UnmarshalBinary: invalid data size")
+	payload, err := payloadOf(data, h)
+	if err != nil {
+		return fmt.Errorf("EndorseBlockMessage UnmarshalBinary: %w", err)
 	}
-	m.Bytes = make([]byte, h.payloadLength)
-	copy(m.Bytes, data[maxHeaderLength:maxHeaderLength+h.payloadLength])
+	m.Bytes = bytes.Clone(payload)
 	return nil
 }
 

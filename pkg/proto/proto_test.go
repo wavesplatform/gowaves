@@ -3,6 +3,7 @@ package proto
 import (
 	"bytes"
 	"encoding"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"math"
 	"net"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -621,6 +623,325 @@ func TestBlockIdsMessageRoundTrip(t *testing.T) {
 	assert.Equal(t, res, msg)
 }
 
+// TestPayloadDecodersRoundTrip covers the decoders that take their payload through payloadOf.
+func TestPayloadDecodersRoundTrip(t *testing.T) {
+	payload := BytesPayload{0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10}
+	microBlockBody := BytesPayload(bytes.Repeat([]byte{0x5a}, crypto.SignatureSize*2+1))
+	id0 := NewBlockIDFromSignature(crypto.Signature{0x1})
+	id1 := NewBlockIDFromDigest(crypto.Digest{0x2})
+	peers := PeerInfos{{Addr: net.ParseIP("127.0.0.1"), Port: 6868}, {Addr: net.ParseIP("10.0.0.2"), Port: 6869}}
+	signatures := Signatures{crypto.Signature{0x1}, crypto.Signature{0x2}}
+	for _, tc := range []struct {
+		name string
+		msg  Message
+		res  func() Message
+	}{
+		{"PeersMessage", &PeersMessage{Peers: peers},
+			func() Message { return &PeersMessage{} }},
+		{"GetSignaturesMessage", &GetSignaturesMessage{Signatures: signatures},
+			func() Message { return &GetSignaturesMessage{} }},
+		{"SignaturesMessage", &SignaturesMessage{Signatures: signatures},
+			func() Message { return &SignaturesMessage{} }},
+		{"ScoreMessage", &ScoreMessage{Score: payload},
+			func() Message { return &ScoreMessage{} }},
+		{"TransactionMessage", &TransactionMessage{Transaction: payload},
+			func() Message { return &TransactionMessage{} }},
+		{"MicroBlockMessage", &MicroBlockMessage{Body: microBlockBody},
+			func() Message { return &MicroBlockMessage{} }},
+		{"MicroBlockRequestMessage", &MicroBlockRequestMessage{TotalBlockSig: id0},
+			func() Message { return &MicroBlockRequestMessage{} }},
+		{"MicroBlockInvMessage", &MicroBlockInvMessage{Body: payload},
+			func() Message { return &MicroBlockInvMessage{} }},
+		{"GetBlockIDsMessage", &GetBlockIDsMessage{Blocks: []BlockID{id0, id1}},
+			func() Message { return &GetBlockIDsMessage{} }},
+		{"BlockIDsMessage", &BlockIDsMessage{Blocks: []BlockID{id0, id1}},
+			func() Message { return &BlockIDsMessage{} }},
+		{"BlockSnapshotMessage", &BlockSnapshotMessage{Bytes: payload},
+			func() Message { return &BlockSnapshotMessage{} }},
+		{"MicroBlockSnapshotMessage", &MicroBlockSnapshotMessage{Bytes: payload},
+			func() Message { return &MicroBlockSnapshotMessage{} }},
+		{"BlockMessage", &BlockMessage{BlockBytes: payload},
+			func() Message { return &BlockMessage{} }},
+		{"EndorseBlockMessage", &EndorseBlockMessage{Bytes: payload},
+			func() Message { return &EndorseBlockMessage{} }},
+		{"PBBlockMessage", &PBBlockMessage{PBBlockBytes: payload},
+			func() Message { return &PBBlockMessage{} }},
+		{"PBTransactionMessage", &PBTransactionMessage{Transaction: payload},
+			func() Message { return &PBTransactionMessage{} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msgBytes, err := tc.msg.MarshalBinary()
+			require.NoError(t, err)
+
+			res := tc.res()
+			require.NoError(t, res.UnmarshalBinary(msgBytes))
+			assert.Equal(t, tc.msg, res)
+
+			// Trailing bytes after the frame must not leak into the payload.
+			withTail := append(bytes.Clone(msgBytes), 0xde, 0xad, 0xbe, 0xef)
+			res = tc.res()
+			require.NoError(t, res.UnmarshalBinary(withTail))
+			assert.Equal(t, tc.msg, res)
+
+			// The decoded message must not alias the input buffer.
+			for i := range withTail {
+				withTail[i] = 0xff
+			}
+			assert.Equal(t, tc.msg, res)
+
+			// Round trip through the generic decoder.
+			decoded, err := UnmarshalMessage(msgBytes)
+			require.NoError(t, err)
+			assert.Equal(t, tc.msg, decoded)
+		})
+	}
+}
+
+// TestBlockIDsDecodersStopAtFrameEnd checks that the block ID decoders do not read past the declared payload:
+// the payload ends in the middle of the last block ID, and the bytes after the frame would complete it.
+func TestBlockIDsDecodersStopAtFrameEnd(t *testing.T) {
+	id := NewBlockIDFromDigest(crypto.Digest{0x3})
+	idBytes := id.Bytes()
+	full := append([]byte{0x00, 0x00, 0x00, 0x01, byte(len(idBytes))}, idBytes...)
+	truncated := full[:len(full)-1]
+	for _, tc := range []struct {
+		name string
+		id   PeerMessageID
+		msg  Message
+	}{
+		{"GetBlockIDsMessage", ContentIDGetBlockIDs, &GetBlockIDsMessage{}},
+		{"BlockIDsMessage", ContentIDBlockIDs, &BlockIDsMessage{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frame := frameWithPayload(t, tc.id, truncated)
+			data := append(bytes.Clone(frame), full[len(full)-1:]...)
+			assert.ErrorContains(t, tc.msg.UnmarshalBinary(data), "block IDs count 1 exceeds payload of 32 bytes")
+		})
+	}
+}
+
+// blockIDsCountCases are block ID list payloads whose declared count cannot fit in the remaining bytes.
+// Each encoded block ID takes at least 1 + crypto.DigestSize bytes.
+func blockIDsCountCases() []struct {
+	name    string
+	payload []byte
+	errText string
+} {
+	idBytes := NewBlockIDFromDigest(crypto.Digest{0x3}).Bytes()
+	oneID := append([]byte{byte(len(idBytes))}, idBytes...)
+	countPrefix := func(count uint32) []byte {
+		return binary.BigEndian.AppendUint32(nil, count)
+	}
+	return []struct {
+		name    string
+		payload []byte
+		errText string
+	}{
+		{"MaxCountEmptyRemainder", countPrefix(math.MaxUint32),
+			"block IDs count 4294967295 exceeds payload of 0 bytes"},
+		{"CountTwoDataForOne", append(countPrefix(2), oneID...),
+			"block IDs count 2 exceeds payload of 33 bytes"},
+		{"CountOneDataOneByteShort", append(countPrefix(1), oneID[:len(oneID)-1]...),
+			"block IDs count 1 exceeds payload of 32 bytes"},
+	}
+}
+
+// TestUnmarshalBlockIDsCountExceedsPayload checks that unmarshalBlockIDs rejects a count that the payload cannot
+// hold before allocating the result slice.
+func TestUnmarshalBlockIDsCountExceedsPayload(t *testing.T) {
+	for _, tc := range blockIDsCountCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			ids, err := unmarshalBlockIDs(tc.payload)
+			assert.Nil(t, ids)
+			assert.ErrorContains(t, err, tc.errText)
+		})
+	}
+}
+
+// TestUnmarshalBlockIDsMalformedIDs checks inputs whose count passes the minimum size bound
+// but whose block IDs are malformed: the per-ID checks must still reject them.
+func TestUnmarshalBlockIDsMalformedIDs(t *testing.T) {
+	sigID := NewBlockIDFromSignature(crypto.Signature{0x1}).Bytes()
+	countPrefix := func(count uint32) []byte {
+		return binary.BigEndian.AppendUint32(nil, count)
+	}
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+		errText string
+	}{
+		// 64 + 2 bytes pass the bound for two IDs (2*33 = 66), but the second ID has only its length byte.
+		{"SecondIDMissingBytes", append(append(append(countPrefix(2), byte(len(sigID))), sigID...), byte(len(sigID))),
+			"message too short 66"},
+		// 97 bytes pass the bound for two IDs, but the second ID declares 64 bytes and only 31 remain.
+		{"SecondIDShortBytes", append(append(append(countPrefix(2), byte(len(sigID))), sigID...),
+			append([]byte{byte(len(sigID))}, bytes.Repeat([]byte{0x7}, 31)...)...), "message too short 97"},
+		{"ZeroLengthID", append(countPrefix(1), bytes.Repeat([]byte{0x0}, 1+crypto.DigestSize)...),
+			"bad block ID bytes"},
+		{"UnsupportedIDLength", append(append(countPrefix(1), 10), bytes.Repeat([]byte{0x7}, crypto.DigestSize)...),
+			"bad block ID bytes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ids, err := unmarshalBlockIDs(tc.payload)
+			assert.Nil(t, ids)
+			assert.ErrorContains(t, err, tc.errText)
+		})
+	}
+}
+
+// TestUnmarshalMessageBlockIDsCountExceedsPayload sends block ID list messages with an oversized count through
+// the generic decoder. The MaxCountEmptyRemainder case is a 21-byte frame: the header with checksum followed by
+// a 4-byte count only.
+func TestUnmarshalMessageBlockIDsCountExceedsPayload(t *testing.T) {
+	for _, id := range []PeerMessageID{ContentIDGetBlockIDs, ContentIDBlockIDs} {
+		for _, tc := range blockIDsCountCases() {
+			t.Run(fmt.Sprintf("ContentID-0x%02x/%s", byte(id), tc.name), func(t *testing.T) {
+				_, err := UnmarshalMessage(frameWithPayload(t, id, tc.payload))
+				assert.ErrorContains(t, err, tc.errText)
+			})
+		}
+	}
+}
+
+// TestParseMessageWrappedLengthNoPanic feeds ParseMessage a header whose total length Length+msgLenSize wraps
+// around in uint32 arithmetic. Header.Validate accepts the header, the total length check must reject it.
+func TestParseMessageWrappedLengthNoPanic(t *testing.T) {
+	const payloadLength = 0xFFFFFFF0
+	data := make([]byte, headerSizeWithPayload)
+	// Header.Validate expects headerSizeWithPayload+payloadLength-msgLenSize = 0xFFFFFFFD, adding msgLenSize to it
+	// wraps to 1 in uint32.
+	binary.BigEndian.PutUint32(data[0:4], 0xFFFFFFFD)
+	binary.BigEndian.PutUint32(data[4:8], headerMagic)
+	data[HeaderContentIDPosition] = byte(ContentIDGetBlock)
+	binary.BigEndian.PutUint32(data[9:headerSizeWithoutPayload], payloadLength)
+	var (
+		m   GetBlockMessage
+		err error
+	)
+	require.NotPanics(t, func() { err = m.UnmarshalBinary(data) })
+	assert.ErrorContains(t, err, "expected data at least 4294967297, found 17")
+}
+
+// wrappedLengthHeader returns a 17-byte header (with checksum, without payload) declaring the given payload length
+// and a message length computed in uint32 arithmetic, as a wrapping validator would expect it.
+func wrappedLengthHeader(id PeerMessageID, payloadLength uint32) []byte {
+	data := make([]byte, headerSizeWithPayload)
+	binary.BigEndian.PutUint32(data[0:4], headerSizeWithPayload+payloadLength-msgLenSize)
+	binary.BigEndian.PutUint32(data[4:8], headerMagic)
+	data[HeaderContentIDPosition] = byte(id)
+	binary.BigEndian.PutUint32(data[9:headerSizeWithoutPayload], payloadLength)
+	return data
+}
+
+func TestHeaderValidateWrappedLength(t *testing.T) {
+	for _, tc := range []struct {
+		payloadLength uint32
+		ok            bool
+	}{
+		{payloadLength: 1, ok: true},
+		{payloadLength: math.MaxUint32 - headerSizeWithPayload + msgLenSize, ok: true},      // Length == math.MaxUint32.
+		{payloadLength: math.MaxUint32 - headerSizeWithPayload + msgLenSize + 1, ok: false}, // Length wraps to 0.
+		{payloadLength: math.MaxUint32, ok: false},                                          // Length wraps to 12.
+	} {
+		t.Run(fmt.Sprintf("%#x", tc.payloadLength), func(t *testing.T) {
+			var h Header
+			require.NoError(t, h.UnmarshalBinary(wrappedLengthHeader(ContentIDBlock, tc.payloadLength)))
+			err := h.Validate(ContentIDBlock)
+			if tc.ok {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorContains(t, err, "incorrect message length in header")
+			}
+		})
+	}
+}
+
+// TestReadMessageFromWrappedLength checks that the stream decoding path used by pkg/networking rejects a header whose
+// message length matches the wrapped uint32 sum of header and payload lengths.
+func TestReadMessageFromWrappedLength(t *testing.T) {
+	for _, payloadLength := range []uint32{math.MaxUint32 - headerSizeWithPayload + msgLenSize + 1, math.MaxUint32} {
+		t.Run(fmt.Sprintf("%#x", payloadLength), func(t *testing.T) {
+			_, _, err := ReadMessageFrom(bytes.NewReader(wrappedLengthHeader(ContentIDBlock, payloadLength)))
+			assert.ErrorContains(t, err, "message header is not valid: invalid header: incorrect message length")
+		})
+	}
+}
+
+// TestPayloadDecodersWrappedLengthNoPanic feeds 17-byte frames (header with checksum, no payload) whose declared
+// payload length makes headerSizeWithPayload+payloadLength wrap around in uint32 arithmetic.
+func TestPayloadDecodersWrappedLengthNoPanic(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		id   PeerMessageID
+		msg  func() Message
+	}{
+		{"PeersMessage", ContentIDPeers, func() Message { return &PeersMessage{} }},
+		{"GetSignaturesMessage", ContentIDGetSignatures, func() Message { return &GetSignaturesMessage{} }},
+		{"SignaturesMessage", ContentIDSignatures, func() Message { return &SignaturesMessage{} }},
+		{"ScoreMessage", ContentIDScore, func() Message { return &ScoreMessage{} }},
+		{"TransactionMessage", ContentIDTransaction, func() Message { return &TransactionMessage{} }},
+	} {
+		for _, payloadLength := range []uint32{1, 0xFFFFFFEF, 0xFFFFFFF0, math.MaxUint32} {
+			t.Run(fmt.Sprintf("%s/%#x", tc.name, payloadLength), func(t *testing.T) {
+				data := make([]byte, headerSizeWithPayload)
+				binary.BigEndian.PutUint32(data[0:4], headerSizeWithPayload-msgLenSize+payloadLength)
+				binary.BigEndian.PutUint32(data[4:8], headerMagic)
+				data[HeaderContentIDPosition] = byte(tc.id)
+				binary.BigEndian.PutUint32(data[9:headerSizeWithoutPayload], payloadLength)
+				var err error
+				require.NotPanics(t, func() { err = tc.msg().UnmarshalBinary(data) })
+				assert.ErrorContains(t, err, "message frame is too short")
+			})
+		}
+	}
+}
+
+// TestBlockDecodersDeclaredLengthExceedsFrame feeds 17-byte frames (header with checksum, no payload) whose declared
+// payload length is larger than the frame, including values that wrap headerSizeWithPayload+payloadLength in uint32.
+// The decoders must return an error before allocating or slicing the payload.
+func TestBlockDecodersDeclaredLengthExceedsFrame(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		id   PeerMessageID
+		msg  func() Message
+	}{
+		{"BlockMessage", ContentIDBlock, func() Message { return &BlockMessage{} }},
+		{"EndorseBlockMessage", ContentIDEndorseBlock, func() Message { return &EndorseBlockMessage{} }},
+		{"PBBlockMessage", ContentIDPBBlock, func() Message { return &PBBlockMessage{} }},
+		{"PBTransactionMessage", ContentIDPBTransaction, func() Message { return &PBTransactionMessage{} }},
+		{"BlockSnapshotMessage", ContentIDBlockSnapshot, func() Message { return &BlockSnapshotMessage{} }},
+		{"MicroBlockSnapshotMessage", ContentIDMicroBlockSnapshot,
+			func() Message { return &MicroBlockSnapshotMessage{} }},
+	} {
+		for _, payloadLength := range []uint32{1, 0xFFFFFFEF, math.MaxUint32} {
+			t.Run(fmt.Sprintf("%s/%#x", tc.name, payloadLength), func(t *testing.T) {
+				data := make([]byte, headerSizeWithPayload)
+				binary.BigEndian.PutUint32(data[0:4], headerSizeWithPayload-msgLenSize+payloadLength)
+				binary.BigEndian.PutUint32(data[4:8], headerMagic)
+				data[HeaderContentIDPosition] = byte(tc.id)
+				binary.BigEndian.PutUint32(data[9:headerSizeWithoutPayload], payloadLength)
+				var err error
+				require.NotPanics(t, func() { err = tc.msg().UnmarshalBinary(data) })
+				assert.ErrorContains(t, err, "message frame is too short")
+			})
+		}
+	}
+}
+
+func TestMicroBlockMessageTooSmallPayload(t *testing.T) {
+	body := bytes.Repeat([]byte{0x5a}, crypto.SignatureSize*2)
+	frame := frameWithPayload(t, ContentIDMicroblock, body)
+	for name, data := range map[string][]byte{
+		"ExactFrame":   frame,
+		"TrailingData": append(bytes.Clone(frame), 0xde, 0xad, 0xbe, 0xef),
+	} {
+		t.Run(name, func(t *testing.T) {
+			var m MicroBlockMessage
+			assert.EqualError(t, m.UnmarshalBinary(data), "invalid micro block size")
+		})
+	}
+}
+
 func TestVersion_Cmp(t *testing.T) {
 	require.Equal(t, 0, NewVersion(1, 2, 1).Cmp(NewVersion(1, 2, 1)))
 	require.Equal(t, 1, NewVersion(2, 2, 1).Cmp(NewVersion(1, 2, 1)))
@@ -803,5 +1124,183 @@ func Test_transformToStandardSig(t *testing.T) {
 		require.NoError(t, err)
 		transformed := transformToStandardSig(data)
 		require.Equal(t, expectedHex2, EncodeToHexString(transformed))
+	})
+}
+
+// acceptedContentIDs returns every content ID for which CreateMessageByContentID returns a message.
+func acceptedContentIDs(t *testing.T) []PeerMessageID {
+	t.Helper()
+	var ids []PeerMessageID
+	for i := range math.MaxUint8 + 1 {
+		id := PeerMessageID(i)
+		if _, err := CreateMessageByContentID(id); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	require.NotEmpty(t, ids)
+	return ids
+}
+
+// zeroPayloadFrame builds a 13-byte frame with zero payload length and no checksum:
+// 00 00 00 09 12 34 56 78 <id> 00 00 00 00.
+func zeroPayloadFrame(t *testing.T, id PeerMessageID) []byte {
+	t.Helper()
+	h, err := NewHeader(id, nil)
+	require.NoError(t, err)
+	frame, err := h.MarshalBinary()
+	require.NoError(t, err)
+	require.Len(t, frame, int(headerSizeWithoutPayload))
+	return frame
+}
+
+// frameWithPayload builds a valid frame (17-byte header with correct checksum followed by the payload).
+func frameWithPayload(t *testing.T, id PeerMessageID, payload []byte) []byte {
+	t.Helper()
+	h, err := NewHeader(id, payload)
+	require.NoError(t, err)
+	frame, err := h.MarshalBinary()
+	require.NoError(t, err)
+	require.Len(t, frame, int(headerSizeWithPayload))
+	return append(frame, payload...)
+}
+
+// withSpareCapacity copies data into a slice that has extra capacity filled with non-zero junk,
+// so that slicing beyond len(data) does not panic by itself but reads garbage.
+func withSpareCapacity(data []byte, spare int) []byte {
+	buf := bytes.Repeat([]byte{0xAB}, len(data)+spare)
+	copy(buf, data)
+	return buf[:len(data)]
+}
+
+func TestUnmarshalMessageShortFrameNoPanic(t *testing.T) {
+	// payloadRequiredIDs are the content IDs whose decoders take the payload through payloadOf
+	// and therefore must reject a 13-byte frame without the payload checksum.
+	payloadRequiredIDs := []PeerMessageID{
+		ContentIDPeers,
+		ContentIDGetSignatures,
+		ContentIDSignatures,
+		ContentIDScore,
+		ContentIDTransaction,
+		ContentIDMicroblock,
+		ContentIDMicroblockRequest,
+		ContentIDInvMicroblock,
+		ContentIDGetBlockIDs,
+		ContentIDBlockIDs,
+		ContentIDBlockSnapshot,
+		ContentIDMicroBlockSnapshot,
+		ContentIDBlock,
+		ContentIDEndorseBlock,
+		ContentIDPBBlock,
+		ContentIDPBTransaction,
+	}
+	for _, id := range acceptedContentIDs(t) {
+		t.Run(fmt.Sprintf("ID=%d", id), func(t *testing.T) {
+			frame := zeroPayloadFrame(t, id)
+			payloadRequired := slices.Contains(payloadRequiredIDs, id)
+			unmarshal := func(t *testing.T, data []byte) {
+				var err error
+				require.NotPanics(t, func() { _, err = UnmarshalMessage(data) })
+				if payloadRequired {
+					require.Error(t, err, "13-byte frame must be rejected")
+				}
+			}
+			t.Run("ZeroPayloadExactCapacity", func(t *testing.T) {
+				data := slices.Clip(frame)
+				require.Equal(t, len(data), cap(data))
+				unmarshal(t, data)
+			})
+			t.Run("ZeroPayloadSpareCapacity", func(t *testing.T) {
+				data := make([]byte, len(frame), 64)
+				copy(data, frame)
+				unmarshal(t, data)
+				unmarshal(t, withSpareCapacity(frame, 64))
+			})
+			t.Run("DeclaredPayloadLongerThanData", func(t *testing.T) {
+				// Large enough to pass every decoder's own payload size check (e.g. the 129-byte micro block minimum),
+				// so that a truncated frame is rejected by the frame length check and not by later content validation.
+				const declared = 200
+				// The payload starts with a big-endian count of 65536: more items than any truncated frame can hold,
+				// yet small enough that count-prefixed decoders do not allocate gigabytes before failing.
+				filler := append([]byte{0x00, 0x01, 0x00, 0x00}, bytes.Repeat([]byte{0x01}, declared-4)...)
+				full := frameWithPayload(t, id, filler)
+				for _, n := range []int{int(headerSizeWithPayload), int(headerSizeWithPayload) + 1,
+					int(headerSizeWithPayload) + declared/2, len(full) - 1} {
+					for _, data := range [][]byte{full[:n:n], withSpareCapacity(full[:n], 2*declared)} {
+						var err error
+						require.NotPanics(t, func() { _, err = UnmarshalMessage(data) }, "truncated to %d bytes", n)
+						// Spare capacity must not be read as payload: a truncated frame is always an error.
+						require.Error(t, err, "truncated to %d bytes, cap %d", n, cap(data))
+						if payloadRequired {
+							assert.ErrorContains(t, err, "message frame is too short", "truncated to %d bytes", n)
+						}
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestReadMessageFromShortFrameNoPanic(t *testing.T) {
+	for _, id := range acceptedContentIDs(t) {
+		t.Run(fmt.Sprintf("ID=%d", id), func(t *testing.T) {
+			frames := map[string][]byte{
+				"ZeroPayload":     zeroPayloadFrame(t, id),
+				"OneBytePayload":  frameWithPayload(t, id, []byte{0x01}),
+				"FourBytePayload": frameWithPayload(t, id, []byte{0x00, 0x00, 0x00, 0x01}),
+			}
+			for name, frame := range frames {
+				t.Run(name, func(t *testing.T) {
+					require.NotPanics(t, func() { _, _, _ = ReadMessageFrom(bytes.NewReader(frame)) })
+				})
+			}
+		})
+	}
+}
+
+func TestPayloadOf(t *testing.T) {
+	makeData := func(n int) []byte {
+		data := make([]byte, n)
+		for i := range data {
+			data[i] = byte(i)
+		}
+		return data
+	}
+	for _, tc := range []struct {
+		name       string
+		dataLen    int
+		payloadLen uint32
+		ok         bool
+	}{
+		{name: "13BytesZeroPayload", dataLen: 13, payloadLen: 0, ok: false},
+		{name: "13BytesWithPayload", dataLen: 13, payloadLen: 4, ok: false},
+		{name: "17BytesZeroPayload", dataLen: 17, payloadLen: 0, ok: true},
+		{name: "ExactFit", dataLen: 17 + 10, payloadLen: 10, ok: true},
+		{name: "ExtraTrailingBytes", dataLen: 17 + 12, payloadLen: 10, ok: true},
+		{name: "OneByteShort", dataLen: 17 + 9, payloadLen: 10, ok: false},
+		{name: "MaxPayloadLength", dataLen: 17 + 10, payloadLen: math.MaxUint32, ok: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := makeData(tc.dataLen)
+			h := Header{payloadLength: tc.payloadLen}
+			var (
+				payload []byte
+				err     error
+			)
+			require.NotPanics(t, func() { payload, err = payloadOf(data, h) })
+			if !tc.ok {
+				require.Error(t, err)
+				assert.Nil(t, payload)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, data[headerSizeWithPayload:headerSizeWithPayload+tc.payloadLen], payload)
+			assert.Len(t, payload, int(tc.payloadLen))
+			assert.Equal(t, len(payload), cap(payload), "payload capacity must not extend past the frame")
+		})
+	}
+	t.Run("SpareCapacityNotReadAsPayload", func(t *testing.T) {
+		data := make([]byte, 17+5, 64)
+		_, err := payloadOf(data, Header{payloadLength: 10})
+		require.Error(t, err)
 	})
 }

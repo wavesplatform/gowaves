@@ -87,6 +87,9 @@ type Session struct {
 	established atomic.Bool // Indicates that incoming Handshake was successfully accepted.
 	draining    atomic.Bool // Indicates that the session is draining, i.e. close is initiated.
 	closing     atomic.Bool // Indicates that the session is closing.
+	// drainOnce makes drain run once and makes every other caller of drain wait until it is complete:
+	// the connection is closed, connErr is set and the context is canceled.
+	drainOnce sync.Once
 
 	// The outcome of the session. The session is terminated by the first event that makes it close: a failure, the
 	// closing of the connection by the other side, Close or the cancellation of the context. Only the failure that
@@ -188,9 +191,12 @@ func (s *Session) RemoteAddrPort() netip.AddrPort {
 	return s.remoteAddrPort
 }
 
-// drain is used to close underlying connection and stop the session loops.
+// drain is used to close underlying connection and stop the session loops. It is done once, by the first caller.
+// The other callers wait until it is complete, so after drain returns the connection is closed, connErr is set
+// and the context is canceled, no matter which goroutine did it.
 func (s *Session) drain() {
-	if s.draining.CompareAndSwap(false, true) {
+	s.drainOnce.Do(func() {
+		s.draining.Store(true)
 		// Session is closing, the handshake timeout is not relevant anymore.
 		s.handshakeState.CompareAndSwap(handshakePending, handshakeAborted)
 		if s.handshakeTimer != nil {
@@ -208,7 +214,7 @@ func (s *Session) drain() {
 		}
 		s.logger.Debug("Stopping session loops")
 		s.cancel() // Cancel the underlying context to interrupt the loops.
-	}
+	})
 }
 
 // fail terminates the session because of the given failure. The failure becomes the cause of the session's end,
@@ -260,7 +266,10 @@ func (s *Session) Close() error {
 	defer s.errLock.Unlock()
 	if s.closing.CompareAndSwap(false, true) {
 		s.logger.Debug("Closing session")
-		s.terminate() // Close the underlying connection and stop the session loops.
+		// Close the underlying connection and stop the session loops. If another goroutine, e.g. the handshake
+		// timer, is draining the session already, the call waits for it, so the error of closing the connection
+		// is available below.
+		s.terminate()
 		s.logger.Debug("Waiting for loops to finish")
 		err := s.g.Wait() // Wait for loops to finish.
 		if cause := s.failure(); cause != nil {
@@ -468,13 +477,8 @@ func (s *Session) writePacket(packet *sendPacket, dataBuf *bytes.Buffer) error {
 func (s *Session) writeConnIfNotClosed(b []byte) error {
 	// Check if the session is closing or the context is done before writing to the connection
 	// (in case of parent context cancellation).
-	if s.closing.Load() {
+	if s.shuttingDown() {
 		return ErrSessionShutdown
-	}
-	select {
-	case <-s.ctx.Done():
-		return ErrSessionShutdown
-	default:
 	}
 
 	// Only sendLoop writes to the connection, so no locking is required here.
@@ -482,6 +486,9 @@ func (s *Session) writeConnIfNotClosed(b []byte) error {
 	// the blocked write is interrupted only by closing the connection.
 	if s.deadliner != nil {
 		if err := s.deadliner.SetWriteDeadline(time.Now().Add(s.writeTimeout)); err != nil {
+			if s.draining.Load() {
+				return ErrSessionShutdown // The connection was closed by the session, nothing was written.
+			}
 			return fmt.Errorf("failed to set write deadline: %w", err)
 		}
 	}
@@ -491,6 +498,20 @@ func (s *Session) writeConnIfNotClosed(b []byte) error {
 		return errors.Join(ErrConnectionWriteTimeout, err)
 	}
 	return err
+}
+
+// shuttingDown reports whether the session is closing. The draining flag is checked because drain closes
+// the connection before it cancels the context, so the context alone does not cover the closing in progress.
+func (s *Session) shuttingDown() bool {
+	if s.closing.Load() || s.draining.Load() {
+		return true
+	}
+	select {
+	case <-s.ctx.Done():
+		return true
+	default:
+		return false
+	}
 }
 
 // receiveLoop continues to receive data until a fatal error is encountered or underlying connection is closed.

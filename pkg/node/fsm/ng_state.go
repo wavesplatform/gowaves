@@ -402,6 +402,17 @@ func (a *NGState) routeBlockEndorsement(
 			slog.String("finalizedBlockID", blockEndorsement.FinalizedBlockID.String()),
 			slog.String("endorsedBlockID", blockEndorsement.EndorsedBlockID.String()),
 		)
+		// The block finalizer rejects a voting with a badly signed conflict, so such a conflict must neither
+		// evict the generator's good endorsement nor get into the miner's votings or be forwarded to peers.
+		valid, vErr := verifyEndorsementSignature(blockEndorsement, gi.BLSPublicKey)
+		if vErr != nil {
+			return vErr
+		}
+		if !valid {
+			slog.Debug("Conflicting block endorsement with invalid BLS signature ignored",
+				"EndorserIndex", blockEndorsement.EndorserIndex)
+			return nil
+		}
 		if a.baseInfo.endorsements.AddConflict(blockEndorsement) {
 			a.baseInfo.actions.SendEndorseBlock(blockEndorsement)
 			slog.Debug("Forwarded conflicting block endorsement",
@@ -413,9 +424,11 @@ func (a *NGState) routeBlockEndorsement(
 		}
 		return nil
 	}
-	// Validate round membership before adding to the pool.
-	if proto.Height(blockEndorsement.FinalizedBlockHeight) > localFinalizedHeight {
-		slog.Debug("Block endorsement with future finalized height ignored",
+	// Validate round membership before adding to the pool. Following the Scala node, a valid endorsement must
+	// carry exactly the round's finalized height: all good endorsements are aggregated into a single signature
+	// over one finalized height, so an endorsement for an older (canonical) height would break the voting.
+	if proto.Height(blockEndorsement.FinalizedBlockHeight) != localFinalizedHeight {
+		slog.Debug("Block endorsement with non-current finalized height ignored",
 			"EndorserIndex", blockEndorsement.EndorserIndex,
 			"FinalizedBlockHeight", blockEndorsement.FinalizedBlockHeight)
 		return nil
@@ -427,11 +440,11 @@ func (a *NGState) routeBlockEndorsement(
 			"ExpectedParent", parentBlockID)
 		return nil
 	}
-	msg, err := blockEndorsement.CryptoMessage().Bytes()
+	valid, err := verifyEndorsementSignature(blockEndorsement, gi.BLSPublicKey)
 	if err != nil {
-		return errors.Wrapf(err, "failed to compute endorsement crypto message")
+		return err
 	}
-	if ok, _ := bls.Verify(gi.BLSPublicKey, msg, blockEndorsement.Signature); !ok {
+	if !valid {
 		slog.Debug("Block endorsement with invalid BLS signature ignored",
 			"EndorserIndex", blockEndorsement.EndorserIndex)
 		return nil
@@ -457,6 +470,16 @@ func (a *NGState) routeBlockEndorsement(
 		"EndorsedBlockID", blockEndorsement.EndorsedBlockID,
 		"Signature", blockEndorsement.Signature.String())
 	return nil
+}
+
+// verifyEndorsementSignature reports whether the endorsement is signed with the given generator's BLS key.
+func verifyEndorsementSignature(e *proto.BlockEndorsement, pk bls.PublicKey) (bool, error) {
+	msg, err := e.CryptoMessage().Bytes()
+	if err != nil {
+		return false, errors.Wrapf(err, "failed to compute endorsement crypto message")
+	}
+	ok, _ := bls.Verify(pk, msg, e.Signature)
+	return ok, nil
 }
 
 func (a *NGState) isConflictingEndorsement(
@@ -500,9 +523,23 @@ func (a *NGState) tryGetCurrentFinalizationVoting(height proto.Height) (*proto.F
 		slog.Debug("No committed generators found, skipping finalization voting")
 	}
 
-	finalization, err := a.baseInfo.endorsements.FormFinalization()
+	// The round's finalized height is required for votings with conflicting endorsements only.
+	// It is the same height the incoming endorsements are checked against in routeBlockEndorsement.
+	roundFinalizedHeight, err := a.baseInfo.storage.LastFinalizedHeight()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get last finalized height: %w", err)
+	}
+	finalization, err := a.baseInfo.endorsements.FormFinalization(roundFinalizedHeight)
 	if err != nil {
 		return nil, err
+	}
+	// The block finalizer rejects a voting whose finalized height is not less than the parent block height
+	// (height - 1), as the Scala node does. Such a voting can only be formed at heights <= 2 or right after
+	// a soft rollback to the last finalized block. Skip it instead of producing a microblock that fails to apply.
+	if finalization.FinalizedBlockHeight+1 >= height {
+		slog.Debug("Skipping finalization voting for the parent block height",
+			slog.Uint64("height", height), slog.Uint64("finalizedBlockHeight", finalization.FinalizedBlockHeight))
+		return nil, errNoEndorsements
 	}
 	return &finalization, nil
 }

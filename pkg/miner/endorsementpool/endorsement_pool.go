@@ -15,6 +15,8 @@ import (
 
 const EndorsementIDCacheSizeDefault = 1000
 
+const genesisBlockHeight proto.Height = 1
+
 type heapItem struct {
 	eb         *proto.BlockEndorsement
 	endorserPK bls.PublicKey
@@ -226,18 +228,27 @@ func (p *EndorsementPool) HasUpdate() bool {
 //
 // The snapshot (good endorsements) is always the full current set.
 // The conflicts section contains only entries added since the previous CommitFinalization call.
-func (p *EndorsementPool) FormFinalization() (proto.FinalizationVoting, error) {
+//
+// roundFinalizedHeight is the last finalized height of the current round. It is used as the voting's
+// FinalizedBlockHeight when the pool holds only conflicting endorsements, because every non-empty voting must
+// carry a finalized height of at least 1. With good endorsements the height is taken from the endorsements,
+// since the aggregated signature is built over it.
+func (p *EndorsementPool) FormFinalization(roundFinalizedHeight proto.Height) (proto.FinalizationVoting, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	if len(p.h) == 0 && len(p.conflicts) == 0 {
 		return proto.FinalizationVoting{}, errors.New("pool is empty: no endorsements to form finalization")
 	}
+	if len(p.h) == 0 && roundFinalizedHeight < genesisBlockHeight {
+		return proto.FinalizationVoting{}, fmt.Errorf(
+			"invalid round finalized height %d: must be at least %d", roundFinalizedHeight, genesisBlockHeight)
+	}
 
 	var (
 		aggregatedSig   *bls.Signature
 		endorserIndexes []uint32
-		finalizedHeight proto.Height
+		finalizedHeight = roundFinalizedHeight
 	)
 
 	if len(p.h) > 0 {

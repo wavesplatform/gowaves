@@ -22,9 +22,12 @@ func newFinalizer(generators *generatorsStorage, finality *finality) *finalizer 
 }
 
 func (f *finalizer) checkBlockFinalization(voting proto.FinalizationVoting, height proto.Height) error {
-	if voting.FinalizedBlockHeight >= height {
-		return fmt.Errorf("invalid finalization voting: finalized block height %d should be less than block height %d",
-			voting.FinalizedBlockHeight, height)
+	// The finalized block height must be less than the parent block height (height - 1).
+	// Written as FinalizedBlockHeight+1 >= height to avoid underflow of height-1; FinalizedBlockHeight
+	// comes from an int32 protobuf field, so the addition cannot overflow.
+	if voting.FinalizedBlockHeight+1 >= height {
+		return fmt.Errorf("invalid finalization voting: finalized block height %d should be less than "+
+			"parent block height %d", voting.FinalizedBlockHeight, height-1)
 	}
 	gs, err := f.generators.generators(height)
 	if err != nil {
@@ -50,14 +53,16 @@ func (f *finalizer) processBlockFinalization(
 		return err
 	}
 	blockID := block.BlockID()
-	if err := f.processConflictingEndorsements(finalizationVoting.ConflictEndorsements, height, blockID); err != nil {
-		return err
-	}
-	// Check that other endorsers are valid to endorse the parent block.
 	bgi, bg, err := f.generators.blockGenerator(height)
 	if err != nil {
 		return fmt.Errorf("failed to get block generator: %w", err)
 	}
+	if pErr := f.processConflictingEndorsements(
+		finalizationVoting.ConflictEndorsements, finalizationVoting.FinalizedBlockHeight, bgi, height, blockID,
+	); pErr != nil {
+		return pErr
+	}
+	// Check that other endorsers are valid to endorse the parent block.
 	pks, endorsersBalance, err := f.collectEndorsers(finalizationVoting.EndorserIndexes, bgi, height)
 	if err != nil {
 		return err
@@ -141,38 +146,91 @@ func (f *finalizer) verifyAggregatedEndorsementSignature(
 	return nil
 }
 
+// processConflictingEndorsements validates conflicting endorsements of the finalization voting and bans their
+// generators. All endorsements are validated before any generator is banned, so a rejected block leaves no bans.
+//
+// A conflicting endorsement is valid if (as in Scala node's validateConflictingEndorsement):
+//   - its endorser is not banned yet;
+//   - its endorser is not the block generator;
+//   - its finalized height is in [1, votingFinalizedHeight];
+//   - there is a block at its finalized height and the block ID differs from the endorsement's finalized block ID;
+//   - its signature is valid.
+//
+// Endorser index bounds and duplicates are checked by generators storage and FinalizationVoting.Validate.
+//
+// TODO: Add the balance rule of conflicting endorsements once the FinalityImprovements feature is supported.
+// Scala node 1.7.x gates it by FinalityImprovements, on 1.6.x it always holds for conflicts listed in the voting.
 func (f *finalizer) processConflictingEndorsements(
-	conflictingEndorsements []proto.BlockEndorsement, blockHeight proto.Height, blockID proto.BlockID,
+	conflictingEndorsements []proto.BlockEndorsement,
+	votingFinalizedHeight proto.Height,
+	blockGeneratorIndex uint32,
+	blockHeight proto.Height,
+	blockID proto.BlockID,
 ) error {
 	for _, ce := range conflictingEndorsements {
-		// Check the signature of conflicting endorsement.
-		cmb, err := ce.CryptoMessage().Bytes()
-		if err != nil {
-			return fmt.Errorf("failed to build crypto message for conflicting endorsement with index %d: %w",
-				ce.EndorserIndex, err)
+		vErr := f.validateConflictingEndorsement(ce, votingFinalizedHeight, blockGeneratorIndex, blockHeight)
+		if vErr != nil {
+			return vErr
 		}
-		gi, err := f.generators.generator(ce.EndorserIndex, blockHeight)
-		if err != nil {
-			return fmt.Errorf("failed to get generator for conflicting endorsement with index %d: %w",
-				ce.EndorserIndex, err)
-		}
-		valid, err := bls.Verify(gi.BLSPublicKey, cmb, ce.Signature)
-		if err != nil {
-			return fmt.Errorf("failed to verify signature of conflicting endorsement with index %d: %w",
-				ce.EndorserIndex, err)
-		}
-		if !valid {
-			return fmt.Errorf("invalid signature of conflicting endorsement with index %d",
-				ce.EndorserIndex)
-		}
+	}
+	for _, ce := range conflictingEndorsements {
 		// Ban generator of conflicting endorsement.
 		if bErr := f.generators.banGenerator(ce.EndorserIndex, blockHeight, blockID); bErr != nil {
 			return fmt.Errorf("failed to ban generator of conflicting endorsement with index %d: %w",
 				ce.EndorserIndex, bErr)
 		}
-		slog.Debug("Conflicting endorsement processed, generator banned",
-			slog.Uint64("blockHeight", blockHeight), slog.String("blockID", blockID.String()),
-			slog.String("generator", gi.Address.String()))
+	}
+	return nil
+}
+
+// validateConflictingEndorsement checks that the endorsement really conflicts with the canonical chain.
+func (f *finalizer) validateConflictingEndorsement(
+	ce proto.BlockEndorsement,
+	votingFinalizedHeight proto.Height,
+	blockGeneratorIndex uint32,
+	blockHeight proto.Height,
+) error {
+	gi, err := f.generators.generator(ce.EndorserIndex, blockHeight)
+	if err != nil {
+		return fmt.Errorf("failed to get generator for conflicting endorsement with index %d: %w",
+			ce.EndorserIndex, err)
+	}
+	if gi.Ban {
+		return fmt.Errorf("conflicting endorsement with index %d is made by already banned generator",
+			ce.EndorserIndex)
+	}
+	if ce.EndorserIndex == blockGeneratorIndex {
+		return fmt.Errorf("conflicting endorsement with index %d is made by block generator",
+			ce.EndorserIndex)
+	}
+	h := proto.Height(ce.FinalizedBlockHeight)
+	if h < 1 || h > votingFinalizedHeight {
+		return fmt.Errorf("conflicting endorsement with index %d has finalized height %d "+
+			"out of range [1, %d]", ce.EndorserIndex, h, votingFinalizedHeight)
+	}
+	canonicalID, err := f.finality.canonicalBlockID(h)
+	if err != nil {
+		return fmt.Errorf("failed to get canonical block for conflicting endorsement "+
+			"with index %d: %w", ce.EndorserIndex, err)
+	}
+	if canonicalID.Equals(ce.FinalizedBlockID) {
+		return fmt.Errorf("conflicting endorsement with index %d does not conflict: "+
+			"block %s is canonical at height %d", ce.EndorserIndex, canonicalID.String(), h)
+	}
+	// Check the signature of conflicting endorsement.
+	cmb, err := ce.CryptoMessage().Bytes()
+	if err != nil {
+		return fmt.Errorf("failed to build crypto message for conflicting endorsement "+
+			"with index %d: %w", ce.EndorserIndex, err)
+	}
+	valid, err := bls.Verify(gi.BLSPublicKey, cmb, ce.Signature)
+	if err != nil {
+		return fmt.Errorf("failed to verify signature of conflicting endorsement "+
+			"with index %d: %w", ce.EndorserIndex, err)
+	}
+	if !valid {
+		return fmt.Errorf("invalid signature of conflicting endorsement with index %d",
+			ce.EndorserIndex)
 	}
 	return nil
 }
