@@ -3,6 +3,7 @@ package fixtures
 import (
 	"context"
 	"log/slog"
+	"testing"
 	"time"
 
 	"github.com/stretchr/testify/suite"
@@ -23,6 +24,8 @@ type BaseSuite struct {
 	Docker      *d.Docker
 	Clients     *clients.NodesClients
 	SendToNodes []clients.Implementation
+
+	suiteT *testing.T // T of the whole suite, see TearDownSuite.
 }
 
 func (suite *BaseSuite) BaseSetup(options ...config.BlockchainOption) {
@@ -31,7 +34,9 @@ func (suite *BaseSuite) BaseSetup(options ...config.BlockchainOption) {
 
 func (suite *BaseSuite) BaseSetupWithImages(scalaRepository, scalaTag string,
 	options ...config.BlockchainOption) {
-	suite.MainCtx, suite.Cancel = context.WithCancel(suite.T().Context())
+	suite.suiteT = suite.T()
+	var abort context.CancelCauseFunc
+	suite.MainCtx, abort, suite.Cancel = newSuiteContext(suite.T())
 	suiteName := strcase.KebabCase(suite.T().Name())
 	cfg, err := config.NewBlockchainConfig(options...)
 	suite.Require().NoError(err, "couldn't create blockchain config")
@@ -47,11 +52,16 @@ func (suite *BaseSuite) BaseSetupWithImages(scalaRepository, scalaTag string,
 	docker, err := d.NewDocker(suite.MainCtx, suiteName)
 	suite.Require().NoError(err, "couldn't create Docker pool")
 	suite.Docker = docker
-
-	if sErr := docker.StartNodes(suite.MainCtx, goConfigurator, scalaConfigurator); sErr != nil {
+	// Containers and the network are released in any case: the setup or the teardown of the suite can be
+	// interrupted by a failure at any point.
+	suite.T().Cleanup(func() {
+		slog.Info("Closing Docker")
 		docker.Finish(suite.MainCtx, suite.Cancel)
-		suite.Require().NoError(sErr, "couldn't start nodes")
-	}
+	})
+
+	sErr := docker.StartNodes(suite.MainCtx, goConfigurator, scalaConfigurator)
+	suite.Require().NoError(sErr, "couldn't start nodes")
+	docker.WatchNodes(suite.MainCtx, abort) // Abort the suite if a node dies.
 
 	suite.Clients = clients.NewNodesClients(suite.MainCtx, suite.T(), docker.GoNode().IP(), docker.ScalaNode().IP(),
 		docker.GoNode().Ports(), docker.ScalaNode().Ports())
@@ -63,12 +73,25 @@ func (suite *BaseSuite) SetupSuite() {
 	suite.BaseSetup()
 }
 
+// TearDownSuite compares the state hashes of the nodes and closes the clients. Docker resources are released by
+// the cleanup function registered in the setup.
 func (suite *BaseSuite) TearDownSuite() {
+	if suite.Clients == nil {
+		return // The setup has failed.
+	}
+	// The teardown of a test that was interrupted by a failure leaves T of that test in the suite. That T is
+	// completed already and any use of it panics, so restore T of the suite.
+	suite.SetT(suite.suiteT)
+	defer func() {
+		slog.Info("Closing clients")
+		suite.Clients.Close(suite.T())
+	}()
+	if cause := abortCause(suite.MainCtx, suite.Docker); cause != nil {
+		// The nodes are not available, do not wait for them.
+		suite.T().Errorf("Suite was aborted, state hashes are not compared: %v", cause)
+		return
+	}
 	suite.Clients.WaitForStateHashEquality(suite.T())
-	slog.Info("Closing clients")
-	suite.Clients.Close(suite.T())
-	slog.Info("Closing Docker")
-	suite.Docker.Finish(suite.MainCtx, suite.Cancel)
 }
 
 func (suite *BaseSuite) SetupTest() {

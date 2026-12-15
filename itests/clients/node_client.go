@@ -28,6 +28,7 @@ import (
 const synchronizedBalancesTimeout = 15 * time.Second
 
 type NodesClients struct {
+	ctx         context.Context // The context of the suite.
 	GoClient    *NodeUniversalClient
 	ScalaClient *NodeUniversalClient
 }
@@ -43,6 +44,7 @@ func NewNodesClients(
 	goNetAddress := net.JoinHostPort(config.DefaultIP, goPorts.BindPort)
 	scalaNetAddress := net.JoinHostPort(config.DefaultIP, scalaPorts.BindPort)
 	return &NodesClients{
+		ctx: ctx,
 		GoClient: NewNodeUniversalClient(
 			ctx, t, NodeGo, goPorts.RESTAPIPort, goPorts.GRPCPort, goNetAddress, peers,
 		),
@@ -103,73 +105,36 @@ func (c *NodesClients) WaitForNewHeight(t *testing.T) uint64 {
 }
 
 func (c *NodesClients) GetMinNodesHeight(t *testing.T) uint64 {
-	goCh := make(chan uint64)
-	scalaCh := make(chan uint64)
-	go func() {
-		goCh <- c.GoClient.HTTPClient.GetHeight(t).Height
-		close(goCh)
-	}()
-	go func() {
-		scalaCh <- c.ScalaClient.HTTPClient.GetHeight(t).Height
-		close(scalaCh)
-	}()
-	goHeight, ok := <-goCh
-	if !ok {
-		t.Fatalf("failed to get height from Go node")
-	}
-	scalaHeight, ok := <-scalaCh
-	if !ok {
-		t.Fatalf("failed to get height from Scala node")
-	}
+	goHeight, scalaHeight := Both(t,
+		func() uint64 { return c.GoClient.HTTPClient.GetHeight(t).Height },
+		func() uint64 { return c.ScalaClient.HTTPClient.GetHeight(t).Height },
+	)
 	return min(goHeight, scalaHeight)
 }
 
 // WaitForHeight waits for nodes to get on given height. Exits if nodes' height already equal or greater than requested.
 // Function returns actual nodes' height.
 func (c *NodesClients) WaitForHeight(t *testing.T, height uint64, opts ...config.WaitOption) uint64 {
-	var (
-		hg, hs uint64
-	)
-
-	params := config.NewWaitParams(opts...)
-	ctx, cancel := context.WithTimeout(params.Ctx, params.Timeout)
+	params := config.NewWaitParams(c.ctx, opts...)
+	// The failure of one node stops the waiting for the other one.
+	ctx, cancel := context.WithCancel(params.Ctx)
 	defer cancel()
+	opts = append(opts, config.WaitWithContext(ctx))
 
-	g, gCtx := errgroup.WithContext(ctx)
-	g.Go(func() error {
-		for gCtx.Err() == nil {
-			hg = c.GoClient.HTTPClient.GetHeight(t).Height
-			if hg >= height {
-				return nil
-			}
-			select {
-			case <-gCtx.Done():
-				return gCtx.Err()
-			case <-time.After(time.Second):
-				// Sleep for a second before checking the height again.
-			}
+	wait := func(cl *NodeUniversalClient) func() uint64 {
+		return func() uint64 {
+			ok := false
+			defer func() {
+				if !ok {
+					cancel()
+				}
+			}()
+			h := cl.WaitForHeight(t, height, opts...) // Fails the test and does not return on error.
+			ok = true
+			return h
 		}
-		return gCtx.Err()
-	})
-	g.Go(func() error {
-		for gCtx.Err() == nil {
-			hs = c.ScalaClient.HTTPClient.GetHeight(t).Height
-			if hs >= height {
-				return nil
-			}
-			select {
-			case <-gCtx.Done():
-				return gCtx.Err()
-			case <-time.After(time.Second):
-				// Sleep for a second before checking the height again.
-			}
-		}
-		return gCtx.Err()
-	})
-	// Wait for both goroutines to finish.
-	if err := g.Wait(); err != nil && !errors.Is(err, context.Canceled) {
-		t.Fatalf("Failed to wait for height %d: %v", height, err)
 	}
+	hg, hs := Both(t, wait(c.GoClient), wait(c.ScalaClient))
 	return min(hg, hs)
 }
 
@@ -307,7 +272,7 @@ func (c *NodesClients) requestAvailableBalancesForAddresses(
 func (c *NodesClients) SynchronizedWavesBalances(
 	t *testing.T, addresses ...proto.WavesAddress,
 ) SynchronisedBalances {
-	ctx, cancel := context.WithTimeout(context.Background(), synchronizedBalancesTimeout)
+	ctx, cancel := context.WithTimeout(c.ctx, synchronizedBalancesTimeout)
 	defer cancel()
 
 	t.Logf("Initial balances request")
