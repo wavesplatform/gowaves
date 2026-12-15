@@ -28,6 +28,7 @@ import (
 	"github.com/wavesplatform/gowaves/pkg/grpc/generated/waves"
 	"github.com/wavesplatform/gowaves/pkg/settings"
 
+	"github.com/wavesplatform/gowaves/itests/clients"
 	"github.com/wavesplatform/gowaves/itests/config"
 	f "github.com/wavesplatform/gowaves/itests/fixtures"
 	"github.com/wavesplatform/gowaves/pkg/client"
@@ -471,20 +472,11 @@ func GetHeightScala(suite *f.BaseSuite) uint64 {
 }
 
 func GetHeight(suite *f.BaseSuite) uint64 {
-	goCh := make(chan uint64)
-	scalaCh := make(chan uint64)
-	go func() {
-		goCh <- GetHeightGo(suite)
-	}()
-	go func() {
-		scalaCh <- GetHeightScala(suite)
-	}()
-	goHeight := <-goCh
-	scalaHeight := <-scalaCh
-	if goHeight < scalaHeight {
-		return goHeight
-	}
-	return scalaHeight
+	goHeight, scalaHeight := clients.Both(suite.T(),
+		func() uint64 { return GetHeightGo(suite) },
+		func() uint64 { return GetHeightScala(suite) },
+	)
+	return min(goHeight, scalaHeight)
 }
 
 func WaitForHeight(suite *f.BaseSuite, height uint64, opts ...config.WaitOption) uint64 {
@@ -567,16 +559,10 @@ func GetFeatureActivationHeightScala(suite *f.BaseSuite, featureID settings.Feat
 }
 
 func GetFeatureActivationHeight(suite *f.BaseSuite, featureID settings.Feature, height uint64) proto.Height {
-	goCh := make(chan proto.Height)
-	scalaCh := make(chan proto.Height)
-	go func() {
-		goCh <- GetFeatureActivationHeightGo(suite, featureID, height)
-	}()
-	go func() {
-		scalaCh <- GetFeatureActivationHeightScala(suite, featureID, height)
-	}()
-	activationHeightGo := <-goCh
-	activationHeightScala := <-scalaCh
+	activationHeightGo, activationHeightScala := clients.Both(suite.T(),
+		func() proto.Height { return GetFeatureActivationHeightGo(suite, featureID, height) },
+		func() proto.Height { return GetFeatureActivationHeightScala(suite, featureID, height) },
+	)
 
 	if activationHeightGo == activationHeightScala && activationHeightGo > 0 {
 		return activationHeightGo
@@ -587,16 +573,10 @@ func GetFeatureActivationHeight(suite *f.BaseSuite, featureID settings.Feature, 
 }
 
 func GetFeatureBlockchainStatus(suite *f.BaseSuite, featureID settings.Feature, height uint64) (string, error) {
-	goCh := make(chan string)
-	scalaCh := make(chan string)
-	go func() {
-		goCh <- GetFeatureBlockchainStatusGo(suite, featureID, height)
-	}()
-	go func() {
-		scalaCh <- GetFeatureBlockchainStatusScala(suite, featureID, height)
-	}()
-	statusGo := <-goCh
-	statusScala := <-scalaCh
+	statusGo, statusScala := clients.Both(suite.T(),
+		func() string { return GetFeatureBlockchainStatusGo(suite, featureID, height) },
+		func() string { return GetFeatureBlockchainStatusScala(suite, featureID, height) },
+	)
 
 	if statusGo == statusScala {
 		return statusGo, nil
@@ -631,25 +611,10 @@ func WaitForFeatureActivation(suite *f.BaseSuite, featureID settings.Feature, he
 	waitingBlocks := GetWaitingBlocks(suite, height, featureID)
 	h := WaitForHeight(suite, height+waitingBlocks, config.WaitWithTimeoutInBlocks(waitingBlocks))
 
-	goCh := make(chan proto.Height)
-	scalaCh := make(chan proto.Height)
-
-	go func() {
-		goCh <- GetFeatureActivationHeightGo(suite, featureID, h)
-		close(goCh)
-	}()
-	go func() {
-		scalaCh <- GetFeatureActivationHeightScala(suite, featureID, h)
-		close(scalaCh)
-	}()
-	activationHeightGo, ok := <-goCh
-	if !ok {
-		suite.FailNowf("Failed to get activation height from Go node", "Feature ID is %d", featureID)
-	}
-	activationHeightScala, ok := <-scalaCh
-	if !ok {
-		suite.FailNowf("Failed to get activation height from Scala node", "Feature ID is %d", featureID)
-	}
+	activationHeightGo, activationHeightScala := clients.Both(suite.T(),
+		func() proto.Height { return GetFeatureActivationHeightGo(suite, featureID, h) },
+		func() proto.Height { return GetFeatureActivationHeightScala(suite, featureID, h) },
+	)
 
 	if activationHeightScala == activationHeightGo {
 		return activationHeightGo
@@ -1033,16 +998,10 @@ func GetRewardTermAtHeightScala(suite *f.BaseSuite, height uint64) uint64 {
 }
 
 func GetRewardTermAtHeight(suite *f.BaseSuite, height uint64) RewardTerm {
-	goCh := make(chan uint64)
-	scalaCh := make(chan uint64)
-	go func() {
-		goCh <- GetRewardTermAtHeightGo(suite, height)
-	}()
-	go func() {
-		scalaCh <- GetRewardTermAtHeightScala(suite, height)
-	}()
-	termGo := <-goCh
-	termScala := <-scalaCh
+	termGo, termScala := clients.Both(suite.T(),
+		func() uint64 { return GetRewardTermAtHeightGo(suite, height) },
+		func() uint64 { return GetRewardTermAtHeightScala(suite, height) },
+	)
 	suite.T().Logf("Go: Reward Term: %d, Scala: Reward Term: %d, height: %d",
 		termGo, termScala, height)
 	return NewRewardTerm(termGo, termScala)
@@ -1074,15 +1033,10 @@ func GetRollbackToHeightScala(suite *f.BaseSuite, height uint64, returnTxToUtx b
 
 func GetRollbackToHeight(suite *f.BaseSuite, height uint64, returnTxToUtx bool) (*proto.BlockID, *proto.BlockID) {
 	suite.T().Logf("Rollback to height: %d from height: %d", height, GetHeight(suite))
-	goCh := make(chan *proto.BlockID)
-	scalaCh := make(chan *proto.BlockID)
-	go func() {
-		goCh <- GetRollbackToHeightGo(suite, height, returnTxToUtx)
-	}()
-	go func() {
-		scalaCh <- GetRollbackToHeightScala(suite, height, returnTxToUtx)
-	}()
-	return <-goCh, <-scalaCh
+	return clients.Both(suite.T(),
+		func() *proto.BlockID { return GetRollbackToHeightGo(suite, height, returnTxToUtx) },
+		func() *proto.BlockID { return GetRollbackToHeightScala(suite, height, returnTxToUtx) },
+	)
 }
 
 // GetBoostBlockRewardPeriodCfg returns boost block reward period.

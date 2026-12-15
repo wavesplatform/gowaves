@@ -14,15 +14,18 @@ type WaitParams struct {
 	Timeout time.Duration
 }
 
-func DefaultWaitParams() *WaitParams {
+// DefaultWaitParams returns the default parameters of waiting bound to the given context, usually the context
+// of the suite, so the waiting is aborted when the suite is.
+func DefaultWaitParams(ctx context.Context) *WaitParams {
 	return &WaitParams{
-		Ctx:     context.Background(),
+		Ctx:     ctx,
 		Timeout: defaultBlockGenerationTimeout,
 	}
 }
 
-func NewWaitParams(opts ...WaitOption) *WaitParams {
-	params := DefaultWaitParams()
+// NewWaitParams returns the parameters of waiting bound to the given context, unless the options override it.
+func NewWaitParams(ctx context.Context, opts ...WaitOption) *WaitParams {
+	params := DefaultWaitParams(ctx)
 	for _, opt := range opts {
 		opt(params)
 	}

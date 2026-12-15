@@ -12,6 +12,7 @@ import (
 )
 
 type NodeUniversalClient struct {
+	ctx            context.Context // The context of the suite.
 	Implementation Implementation
 	HTTPClient     *HTTPClient
 	GRPCClient     *GRPCClient
@@ -22,9 +23,10 @@ func NewNodeUniversalClient(
 	ctx context.Context, t *testing.T, impl Implementation, httpPort, grpcPort, netAddress string, peers []proto.PeerInfo,
 ) *NodeUniversalClient {
 	return &NodeUniversalClient{
+		ctx:            ctx,
 		Implementation: impl,
-		HTTPClient:     NewHTTPClient(t, impl, httpPort),
-		GRPCClient:     NewGRPCClient(t, impl, grpcPort),
+		HTTPClient:     NewHTTPClient(ctx, t, impl, httpPort),
+		GRPCClient:     NewGRPCClient(ctx, t, impl, grpcPort),
 		Connection:     NewNetClient(ctx, t, impl, netAddress, peers),
 	}
 }
@@ -48,11 +50,11 @@ func (c *NodeUniversalClient) Close(t testing.TB) {
 
 func (c *NodeUniversalClient) WaitForHeight(t testing.TB, height uint64, opts ...config.WaitOption) uint64 {
 	var h uint64
-	params := config.NewWaitParams(opts...)
+	params := config.NewWaitParams(c.ctx, opts...)
 	ctx, cancel := context.WithTimeout(params.Ctx, params.Timeout)
 	defer cancel()
 	for context.Cause(ctx) == nil {
-		h = c.HTTPClient.GetHeight(t).Height
+		h = c.HTTPClient.GetHeight(t, config.WaitWithContext(ctx)).Height
 		if h >= height {
 			break
 		}
@@ -66,15 +68,16 @@ func (c *NodeUniversalClient) WaitForHeight(t testing.TB, height uint64, opts ..
 
 	if err := context.Cause(ctx); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("Timeout exceeded while waiting for height %d, current height %d", height, h)
+			t.Fatalf("Timeout exceeded while waiting for height %d on %s node, current height %d",
+				height, c.Implementation.String(), h)
 		}
-		t.Fatalf("Failed to wait for height %d: %v", height, err)
+		t.Fatalf("Failed to wait for height %d on %s node: %v", height, c.Implementation.String(), err)
 	}
 	return h
 }
 
 func (c *NodeUniversalClient) WaitForTransaction(t testing.TB, id crypto.Digest, opts ...config.WaitOption) {
-	params := config.NewWaitParams(opts...)
+	params := config.NewWaitParams(c.ctx, opts...)
 	ctx, cancel := context.WithTimeout(params.Ctx, params.Timeout)
 	defer cancel()
 	err := RetryCtx(ctx, params.Timeout, func() error {

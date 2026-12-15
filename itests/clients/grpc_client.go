@@ -33,18 +33,19 @@ type balanceAtHeight struct {
 
 type GRPCClient struct {
 	impl    Implementation
+	ctx     context.Context // The context of the suite, all requests are aborted when it is done.
 	conn    *grpc.ClientConn
 	timeout time.Duration
 }
 
-func NewGRPCClient(t *testing.T, impl Implementation, port string) *GRPCClient {
+func NewGRPCClient(ctx context.Context, t *testing.T, impl Implementation, port string) *GRPCClient {
 	conn, err := grpc.NewClient(config.DefaultIP+":"+port, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	assert.NoErrorf(t, err, "failed to dial GRPC to %s", impl.String())
-	return &GRPCClient{impl: impl, conn: conn, timeout: defaultTimeout}
+	return &GRPCClient{impl: impl, ctx: ctx, conn: conn, timeout: defaultTimeout}
 }
 
 func (c *GRPCClient) GetFeatureActivationStatusInfo(t *testing.T, h int32) *g.ActivationStatusResponse {
-	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
+	ctx, cancel := context.WithTimeout(c.ctx, c.timeout)
 	defer cancel()
 	response, err := g.NewBlockchainApiClient(c.conn).GetActivationStatus(ctx, &g.ActivationStatusRequest{Height: h})
 	require.NoErrorf(t, err, "[GRPC] failed to get feature activation status from %s node", c.impl.String())
@@ -52,7 +53,7 @@ func (c *GRPCClient) GetFeatureActivationStatusInfo(t *testing.T, h int32) *g.Ac
 }
 
 func (c *GRPCClient) GetHeight(t *testing.T) *client.BlocksHeight {
-	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
+	ctx, cancel := context.WithTimeout(c.ctx, c.timeout)
 	defer cancel()
 	h, err := g.NewBlocksApiClient(c.conn).GetCurrentHeight(ctx, &emptypb.Empty{}, grpc.EmptyCallOption{})
 	assert.NoErrorf(t, err, "[GRPC] failed to get height from %s node", c.impl.String())
@@ -63,7 +64,7 @@ func (c *GRPCClient) GetBlock(t *testing.T, height uint64) *g.BlockWithHeight {
 	if height > math.MaxInt32 {
 		require.FailNow(t, "height is too large to be casted to int32")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
+	ctx, cancel := context.WithTimeout(c.ctx, c.timeout)
 	defer cancel()
 	block, err := g.NewBlocksApiClient(c.conn).GetBlock(ctx,
 		&g.BlockRequest{Request: &g.BlockRequest_Height{Height: int32(height)}, IncludeTransactions: true})
@@ -81,7 +82,7 @@ func (c *GRPCClient) GetAssetBalance(t *testing.T, address proto.WavesAddress, i
 }
 
 func (c *GRPCClient) GetAddressByAlias(t *testing.T, alias string) []byte {
-	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
+	ctx, cancel := context.WithTimeout(c.ctx, c.timeout)
 	defer cancel()
 	addr, err := g.NewAccountsApiClient(c.conn).ResolveAlias(ctx, &wrapperspb.StringValue{Value: alias})
 	assert.NoErrorf(t, err, "failed to get address by alias from %s node", c.impl.String())
@@ -89,7 +90,7 @@ func (c *GRPCClient) GetAddressByAlias(t *testing.T, alias string) []byte {
 }
 
 func (c *GRPCClient) GetAssetsInfo(t *testing.T, id []byte) *g.AssetInfoResponse {
-	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
+	ctx, cancel := context.WithTimeout(c.ctx, c.timeout)
 	defer cancel()
 	assetInfo, err := g.NewAssetsApiClient(c.conn).GetInfo(ctx, &g.AssetRequest{AssetId: id})
 	assert.NoErrorf(t, err, "failed to get asset info from %s node", c.impl.String())
@@ -102,7 +103,7 @@ func (c *GRPCClient) Close(t testing.TB) {
 }
 
 func (c *GRPCClient) getBalance(t *testing.T, req *g.BalancesRequest) *g.BalanceResponse {
-	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
+	ctx, cancel := context.WithTimeout(c.ctx, c.timeout)
 	defer cancel()
 	stream, err := g.NewAccountsApiClient(c.conn).GetBalances(ctx, req, grpc.EmptyCallOption{})
 	assert.NoErrorf(t, err, "[GRPC] failed to get stream from %s node", c.impl.String())
@@ -165,7 +166,7 @@ func (c *GRPCClient) GetDataEntryByKey(t *testing.T, address proto.WavesAddress,
 
 // GetDataEntries returns all data entries for account.
 func (c *GRPCClient) GetDataEntries(t *testing.T, address proto.WavesAddress) []*waves.DataEntry {
-	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
+	ctx, cancel := context.WithTimeout(c.ctx, c.timeout)
 	de := make([]*waves.DataEntry, 0)
 	defer cancel()
 	dr := g.DataRequest{
@@ -186,7 +187,7 @@ func (c *GRPCClient) GetDataEntries(t *testing.T, address proto.WavesAddress) []
 }
 
 func (c *GRPCClient) GetTransactionsStatuses(t *testing.T, txIDs []crypto.Digest) []*g.TransactionStatus {
-	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
+	ctx, cancel := context.WithTimeout(c.ctx, c.timeout)
 	var grpcStatuses []*g.TransactionStatus
 	defer cancel()
 

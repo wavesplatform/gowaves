@@ -3,6 +3,7 @@ package fixtures
 import (
 	"context"
 	"net"
+	"testing"
 
 	"github.com/stoewer/go-strcase"
 	"github.com/stretchr/testify/suite"
@@ -21,10 +22,14 @@ type SingleGoNodeSuite struct {
 	Cfg     config.TestConfig
 	Docker  *d.Docker
 	Client  *clients.NodeUniversalClient
+
+	suiteT *testing.T // T of the whole suite, see TearDownSuite.
 }
 
 func (suite *SingleGoNodeSuite) BaseSetup(options ...config.BlockchainOption) {
-	suite.MainCtx, suite.Cancel = context.WithCancel(suite.T().Context())
+	suite.suiteT = suite.T()
+	var abort context.CancelCauseFunc
+	suite.MainCtx, abort, suite.Cancel = newSuiteContext(suite.T())
 	suiteName := strcase.KebabCase(suite.T().Name())
 	cfg, err := config.NewBlockchainConfig(options...)
 	suite.Require().NoError(err, "couldn't create blockchain config")
@@ -36,11 +41,13 @@ func (suite *SingleGoNodeSuite) BaseSetup(options ...config.BlockchainOption) {
 	docker, err := d.NewDocker(suite.MainCtx, suiteName)
 	suite.Require().NoError(err, "couldn't create Docker pool")
 	suite.Docker = docker
+	// The container and the network are released in any case: the setup or the teardown of the suite can be
+	// interrupted by a failure at any point.
+	suite.T().Cleanup(func() { docker.Finish(suite.MainCtx, suite.Cancel) })
 
-	if sErr := docker.StartGoNode(suite.MainCtx, goConfigurator); sErr != nil {
-		docker.Finish(suite.MainCtx, suite.Cancel)
-		suite.Require().NoError(sErr, "couldn't start Go node container")
-	}
+	sErr := docker.StartGoNode(suite.MainCtx, goConfigurator)
+	suite.Require().NoError(sErr, "couldn't start Go node container")
+	docker.WatchNodes(suite.MainCtx, abort) // Abort the suite if the node dies.
 
 	gp, err := proto.NewPeerInfoFromString(docker.GoNode().IP() + ":" + config.BindPort)
 	suite.Require().NoError(err, "failed to create Go peer info")
@@ -55,9 +62,18 @@ func (suite *SingleGoNodeSuite) SetupSuite() {
 	suite.BaseSetup()
 }
 
+// TearDownSuite closes the client. Docker resources are released by the cleanup function registered in the setup.
 func (suite *SingleGoNodeSuite) TearDownSuite() {
-	suite.Client.Close(suite.T())
-	suite.Docker.Finish(suite.MainCtx, suite.Cancel)
+	if suite.Client == nil {
+		return // The setup has failed.
+	}
+	// The teardown of a test that was interrupted by a failure leaves T of that test in the suite. That T is
+	// completed already and any use of it panics, so restore T of the suite.
+	suite.SetT(suite.suiteT)
+	defer suite.Client.Close(suite.T())
+	if cause := abortCause(suite.MainCtx, suite.Docker); cause != nil {
+		suite.T().Errorf("Suite was aborted: %v", cause)
+	}
 }
 
 func (suite *SingleGoNodeSuite) SetupTest() {

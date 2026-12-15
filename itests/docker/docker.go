@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/moby/moby/api/types/container"
@@ -110,6 +111,10 @@ type Docker struct {
 	scalaNode *NodeContainer
 
 	logs string
+
+	stopWatch context.CancelFunc // Stops the watchers of the containers, nil if WatchNodes was not called.
+	watchers  sync.WaitGroup
+	finish    sync.Once
 }
 
 // NewDocker creates a new Docker handler for a given suite name.
@@ -185,10 +190,90 @@ func (d *Docker) StartScalaNode(ctx context.Context, cfg config.DockerConfigurat
 	return nil
 }
 
+// WatchNodes watches the started containers and aborts the suite if one of them stops running on its own, e.g.
+// the node has crashed or was killed because of the lack of memory. The given function is called with the reason,
+// it is expected to cancel the suite context, so the suite fails at once instead of waiting for the dead node.
+// The watching is stopped by Finish.
+func (d *Docker) WatchNodes(ctx context.Context, abort context.CancelCauseFunc) {
+	ctx, d.stopWatch = context.WithCancel(ctx)
+	for name, node := range map[string]*NodeContainer{"Go": d.goNode, "Scala": d.scalaNode} {
+		if node == nil {
+			continue
+		}
+		d.watchers.Go(func() { d.watchNode(ctx, name, node.container.ID(), abort) })
+	}
+}
+
+func (d *Docker) watchNode(ctx context.Context, name, containerID string, abort context.CancelCauseFunc) {
+	wait := d.client.ContainerWait(ctx, containerID,
+		mobyclient.ContainerWaitOptions{Condition: container.WaitConditionNotRunning})
+	select {
+	case <-ctx.Done():
+		return // The suite is finishing, the container is going to be stopped by Finish.
+	case err := <-wait.Error:
+		if ctx.Err() == nil {
+			log.Printf("[ERR] Failed to watch %s node container %q of suite %q: %v", name, containerID, d.suite, err)
+		}
+	case res := <-wait.Result:
+		if ctx.Err() != nil {
+			return
+		}
+		cause := d.checkNode(ctx, name, containerID)
+		if cause == nil { // Should not happen, the container was reported as not running.
+			cause = fmt.Errorf("%s node container exited unexpectedly with code %d", name, res.StatusCode)
+		}
+		log.Printf("[ERR] Aborting suite %q: %v", d.suite, cause)
+		abort(cause)
+	}
+}
+
+// CheckNodes returns an error if a started container is not running anymore, e.g. the node has crashed or
+// was killed because of the lack of memory. The check does not depend on the state of the given context.
+func (d *Docker) CheckNodes(ctx context.Context) error {
+	ctx = context.WithoutCancel(ctx)
+	var err error
+	if d.goNode != nil {
+		err = stderrs.Join(err, d.checkNode(ctx, "Go", d.goNode.container.ID()))
+	}
+	if d.scalaNode != nil {
+		err = stderrs.Join(err, d.checkNode(ctx, "Scala", d.scalaNode.container.ID()))
+	}
+	return err
+}
+
+// checkNode returns an error that describes why the container has stopped, nil if it is running.
+func (d *Docker) checkNode(ctx context.Context, name, containerID string) error {
+	const inspectTimeout = 5 * time.Second
+	ctx, cancel := context.WithTimeout(ctx, inspectTimeout)
+	defer cancel()
+	res, err := d.client.ContainerInspect(ctx, containerID, mobyclient.ContainerInspectOptions{})
+	if err != nil {
+		return fmt.Errorf("failed to inspect %s node container: %w", name, err)
+	}
+	state := res.Container.State
+	if state == nil || state.Running {
+		return nil
+	}
+	reason := ""
+	if state.OOMKilled {
+		reason = ", it was killed because of the lack of memory (OOM)"
+	}
+	return fmt.Errorf("%s node container exited unexpectedly with code %d%s", name, state.ExitCode, reason)
+}
+
 // Finish stops and removes containers and the suite network, then cancels the suite context with the given function.
 // Cleanup is not interrupted if the given context is already canceled, but the context's values are preserved.
+// It is safe to call Finish multiple times, only the first call does the work.
 func (d *Docker) Finish(ctx context.Context, cancel context.CancelFunc) {
+	d.finish.Do(func() { d.doFinish(ctx, cancel) })
+}
+
+func (d *Docker) doFinish(ctx context.Context, cancel context.CancelFunc) {
 	ctx = context.WithoutCancel(ctx)
+	if d.stopWatch != nil {
+		d.stopWatch() // Containers are stopped deliberately below, it is not a reason to abort the suite.
+		d.watchers.Wait()
+	}
 	eg := errgroup.Group{}
 	if d.scalaNode != nil {
 		eg.Go(func() error {
