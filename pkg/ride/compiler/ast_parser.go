@@ -810,6 +810,16 @@ func (p *astParser) ruleSumGroupOpAtomHandler(node *node32) (ast.Node, s.Type) {
 	return expr, varType
 }
 
+// listOperand is an operand of the list operators with the token used to report type errors.
+type listOperand struct {
+	expr  ast.Node
+	t     s.Type
+	token token32
+}
+
+// ruleListGroupOpAtomHandler compiles a sequence of the list operators '::', '++' and ':+'.
+// As in the Scala parser, '++' and ':+' are left-associative and bind tighter than '::',
+// and '::' is right-associative, so `a :: b ++ c :: d` compiles as `a :: ((b ++ c) :: d)`.
 func (p *astParser) ruleListGroupOpAtomHandler(node *node32) (ast.Node, s.Type) {
 	curNode := node.up
 	expr, varType := p.ruleSumGroupOpAtomHandler(curNode)
@@ -820,14 +830,9 @@ func (p *astParser) ruleListGroupOpAtomHandler(node *node32) (ast.Node, s.Type) 
 	if curNode == nil {
 		return expr, varType
 	}
-	var resExprType s.Type
-	var resListType s.ListType
-	if t, ok := varType.(s.ListType); ok {
-		resListType = t
-	} else {
-		resListType = s.ListType{Type: varType}
-	}
-	for {
+	var heads []listOperand // Left operands of '::', in source order.
+	cur := listOperand{expr: expr, t: varType, token: node.up.token32}
+	for curNode != nil {
 		curNode = skipToNextRule(curNode)
 		operator := curNode.up.pegRule
 		curNode = skipToNextRule(curNode.next)
@@ -835,99 +840,90 @@ func (p *astParser) ruleListGroupOpAtomHandler(node *node32) (ast.Node, s.Type) 
 		if nextExpr == nil {
 			return nil, nil
 		}
-		var funcId ast.Function
+		next := listOperand{expr: nextExpr, t: nextVarType, token: curNode.token32}
 		switch operator {
 		case ruleConsOp:
-			if _, ok := nextVarType.(s.ListType); !ok {
-				p.addError(curNode.token32, "Unexpected types for '::' operator '%s' and '%s'", varType, nextVarType)
-				return nil, nil
-			}
-			funcId = ast.NativeFunction("1100")
-			resListType.AppendList(nextVarType)
-			resExprType = resListType
+			heads = append(heads, cur)
+			cur = next
 		case ruleAppendOp:
-			if _, ok := varType.(s.ListType); !ok {
-				p.addError(curNode.token32, "Unexpected types for ':+' operator '%s' and '%s'", varType, nextVarType)
+			l, ok := cur.t.(s.ListType)
+			if !ok {
+				p.addError(next.token, "Unexpected types for ':+' operator '%s' and '%s'", cur.t, next.t)
 				return nil, nil
-			} else {
-				funcId = ast.NativeFunction("1101")
-				if l, ok := varType.(s.ListType); ok {
-					l.AppendType(nextVarType)
-					resExprType = l
-				} else if u, ok := varType.(s.UnionType); ok {
-					resType := s.UnionType{Types: []s.Type{}}
-					for _, uT := range u.Types {
-						if ul, okL := uT.(s.ListType); okL {
-							ul.AppendType(nextVarType)
-							resType.AppendType(ul)
-						}
-					}
-					resExprType = resType.Simplify()
-				} else {
-					p.addError(curNode.token32, "Unexpected types for ':+' operator '%s' and '%s'", varType, nextVarType)
-					return nil, nil
-				}
 			}
+			l.AppendType(next.t)
+			cur = listOperation("1101", cur, next, l)
 		case ruleConcatOp:
-			funcId = ast.NativeFunction("1102")
-			if l1, ok := varType.(s.ListType); ok {
-				if l2, ok := nextVarType.(s.ListType); ok {
-					l1.AppendList(l2)
-					resExprType = l1
-				} else if u, ok := nextVarType.(s.UnionType); ok {
-					resType := s.UnionType{Types: []s.Type{}}
-					for _, uT := range u.Types {
-						if ul, okL := uT.(s.ListType); okL {
-							ul.AppendList(varType)
-							resType.AppendType(ul)
-						}
-					}
-					resExprType = resType.Simplify()
-				} else {
-					p.addError(curNode.token32, "Unexpected types for '++' operator '%s' snd '%s'", varType, nextVarType)
-					return nil, nil
-				}
-			} else if u1, ok := varType.(s.UnionType); ok {
-				if l, ok := nextVarType.(s.ListType); ok {
-					resType := s.UnionType{Types: []s.Type{}}
-					for _, uT := range u1.Types {
-						if ul, okL := uT.(s.ListType); okL {
-							ul.AppendList(l)
-							resType.AppendType(ul)
-						}
-					}
-					resExprType = resType.Simplify()
-				} else if u2, ok := nextVarType.(s.UnionType); ok {
-					resType := s.UnionType{Types: []s.Type{}}
-					for _, uT1 := range u1.Types {
-						if ul1, okL1 := uT1.(s.ListType); okL1 {
-							for _, uT2 := range u2.Types {
-								if ul2, okL2 := uT2.(s.ListType); okL2 {
-									ul1.AppendList(ul2)
-									resType.AppendType(ul1)
-								}
-							}
-						}
-					}
-					resExprType = resType.Simplify()
-				} else {
-					p.addError(curNode.token32, "Unexpected types for '++' operator '%s' and '%s'", varType, nextVarType)
-					return nil, nil
-				}
-			} else {
-				p.addError(curNode.token32, "Unexpected types for '++' operator '%s' and '%s'", varType, nextVarType)
+			t, ok := concatListTypes(cur.t, next.t)
+			if !ok {
+				p.addError(next.token, "Unexpected types for '++' operator '%s' and '%s'", cur.t, next.t)
 				return nil, nil
 			}
+			cur = listOperation("1102", cur, next, t)
 		default:
 			panic("unhandled default case")
 		}
-		expr = ast.NewFunctionCallNode(funcId, []ast.Node{expr, nextExpr})
 		curNode = curNode.next
-		if curNode == nil {
-			break
-		}
 	}
-	return expr, resExprType
+	for _, head := range slices.Backward(heads) {
+		tail, ok := cur.t.(s.ListType)
+		if !ok {
+			p.addError(cur.token, "Unexpected types for '::' operator '%s' and '%s'", head.t, cur.t)
+			return nil, nil
+		}
+		resListType := s.ListType{Type: head.t}
+		resListType.AppendList(tail)
+		cur = listOperation("1100", head, cur, resListType)
+	}
+	return cur.expr, cur.t
+}
+
+// listOperation returns the call of the list function with the given id on the operands, and its type.
+func listOperation(id string, left, right listOperand, t s.Type) listOperand {
+	return listOperand{
+		expr:  ast.NewFunctionCallNode(ast.NativeFunction(id), []ast.Node{left.expr, right.expr}),
+		t:     t,
+		token: left.token,
+	}
+}
+
+// concatListTypes returns the type of `a ++ b`. As in Scala, both operands must be lists or unions of lists only,
+// and the result is the list of the element types of both.
+func concatListTypes(left, right s.Type) (s.Type, bool) {
+	ls, ok := listTypes(left)
+	if !ok {
+		return nil, false
+	}
+	rs, ok := listTypes(right)
+	if !ok {
+		return nil, false
+	}
+	res := ls[0]
+	for _, l := range slices.Concat(ls[1:], rs) {
+		res.AppendList(l)
+	}
+	return res, true
+}
+
+// listTypes returns the list itself or the members of a union of lists. It returns false for other types,
+// including a union with a member that is not a list.
+func listTypes(t s.Type) ([]s.ListType, bool) {
+	switch tt := t.(type) {
+	case s.ListType:
+		return []s.ListType{tt}, true
+	case s.UnionType:
+		ls := make([]s.ListType, 0, len(tt.Types))
+		for _, m := range tt.Types {
+			l, ok := m.(s.ListType)
+			if !ok {
+				return nil, false
+			}
+			ls = append(ls, l)
+		}
+		return ls, len(ls) > 0
+	default:
+		return nil, false
+	}
 }
 
 func (p *astParser) ruleMultGroupOpAtomHandler(node *node32) (ast.Node, s.Type) {
@@ -1490,6 +1486,9 @@ func (p *astParser) ruleArgSeqHandler(node *node32) ([]ast.Node, []s.Type, []*no
 func (p *astParser) ruleIdentifierAccessHandler(node *node32, obj ast.Node, objType s.Type) (ast.Node, s.Type) {
 	curNode := node
 	fieldName := p.nodeValue(curNode)
+	if objType == nil { // The object failed to compile, and its error is already reported.
+		return nil, nil
+	}
 
 	fieldType, ok := p.stdObjects.GetField(objType, fieldName)
 	if !ok {
@@ -1719,7 +1718,7 @@ func (p *astParser) loadMeta(name string, argsTypes []s.Type) error {
 	switch p.tree.LibVersion {
 	case ast.LibV1, ast.LibV2, ast.LibV3, ast.LibV4, ast.LibV5:
 		return p.loadMetaBeforeV6(name, argsTypes)
-	case ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9:
+	case ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9, ast.LibV10:
 		return p.loadMetaV6(name, argsTypes)
 	}
 	return nil
@@ -1851,7 +1850,7 @@ func (p *astParser) ruleAnnotatedFunc(node *node32) {
 			if !s.CallableRetV4.EqualWithEntry(retType) && !s.ThrowType.Equal(retType) {
 				p.addError(curNode.token32, "CallableFunc must return %s,but return %s", s.CallableRetV4.String(), retType.String())
 			}
-		case ast.LibV5, ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9:
+		case ast.LibV5, ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9, ast.LibV10:
 			if !s.CallableRetV5.EqualWithEntry(retType) && !s.ThrowType.Equal(retType) {
 				p.addError(curNode.token32, "CallableFunc must return %s, but return %s", s.CallableRetV5.String(), retType.String())
 			}
@@ -2039,6 +2038,9 @@ func (p *astParser) ruleValuePatternHandler(node *node32, matchName string, poss
 	nameNode := curNode
 	curNode = skipToNextRule(curNode.next)
 	t := p.ruleTypesHandler(curNode)
+	if t == nil { // The type is undefined, and its error is already reported.
+		return nil, nil
+	}
 
 	if !possibleTypes.EqualWithEntry(t) {
 		p.addError(curNode.token32, "Matching not exhaustive: possible Types are '%s', while matched are '%s'", possibleTypes.String(), t.String())

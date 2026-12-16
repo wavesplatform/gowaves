@@ -1,0 +1,21 @@
+{
+  "type": 4,
+  "id": "G28b6gsotZC16e47Ld1iDqw6GFrh3ywWXtjWvwNoQdio",
+  "fee": 100000,
+  "feeAssetId": null,
+  "timestamp": 1536493877115,
+  "version": 1,
+  "sender": "3P89Gonteikxhpup4ExAf5SaQyHVzeQqvNg",
+  "senderPublicKey": "4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM",
+  "proofs": [
+    "5jpwaJnERa8Gr1ChgrNYnmxm2EtZ4KHC5bW1ZLL7LCY1bUV9gFWFAGjpJaPDCawmFzguqGBgYDyeocpEsKWeYDM1"
+  ],
+  "signature": "5jpwaJnERa8Gr1ChgrNYnmxm2EtZ4KHC5bW1ZLL7LCY1bUV9gFWFAGjpJaPDCawmFzguqGBgYDyeocpEsKWeYDM1",
+  "recipient": "3PJUNKLiFE3dLbgTNtLKN3pYbvSWER4f53P",
+  "assetId": "2sBjKeKCgTBYTpGARMKosU1uYJWct68RSZFHKvMzPieU",
+  "feeAsset": null,
+  "amount": 200,
+  "attachment": "",
+  "height": 1164877,
+  "spentComplexity": 0
+}

@@ -937,6 +937,53 @@ func TestReplaceAllResultLimit(t *testing.T) {
 	}
 }
 
+// TestReplaceAllScalaSizeEstimation ports the cases of Scala ReplaceAllTest (commit 1b7093338f, "Improve size
+// estimation in replaceAll"). For a failing call, a non-zero size is the result size Scala reports in its error and
+// Gowaves must report the same; zero means that the reported sizes differ between the nodes.
+func TestReplaceAllScalaSizeEstimation(t *testing.T) {
+	const limit = proto.MaxDataEntryValueSize // Scala DataEntryValueMax, 32,767 bytes.
+	rep := strings.Repeat
+	for _, test := range []struct {
+		name     string
+		s, o, n  string
+		fail     bool
+		size     int
+		expected string
+	}{
+		{"huge_empty_target_expansion", rep("A", 65536), "", rep("B", 65536), true, 4295098368, ""},
+		{"large_empty_target_expansion", rep("A", 32768), "", rep("B", 32768), true, 1073807360, ""},
+		{"large_non_empty_target_expansion", rep("A", 32768), "A", rep("B", 32768), true, 1073741824, ""},
+		{"non_overlapping_matches_at_limit", rep("a", 21845), "aa", "bbb", false, 0, rep("bbb", 10922) + "a"},
+		{"target_not_found_max_replacement", "abc", "x", rep("z", limit), false, 0, "abc"},
+		{"empty_target_at_limit", rep("a", 16383), "", "b", false, 0, rep("ba", 16383) + "b"},
+		{"utf8_bytes_over_limit", rep("a", 16384), "a", "é", true, 32768, ""},
+		// Java inserts the replacement between the UTF-16 code units of each emoji, and the broken surrogates
+		// are encoded as '?', so Scala reports 70,006 bytes while Gowaves computes 50,006. Both reject.
+		{"empty_target_surrogate_pairs", rep("😀", 5000), "", "é😀", true, 0, ""},
+		{"surrogate_pair_replacement", rep("aaa", 6000), "aa", "😀😀", true, 72000, ""},
+		// The two Scala cases with a lone surrogate as the target ("\ud83d" and "\ude00") are not ported:
+		// a lone UTF-16 surrogate has no UTF-8 encoding, so a Go string cannot hold one.
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			r, err := replaceAll(nil, rideString(test.s), rideString(test.o), rideString(test.n))
+			if test.fail {
+				require.Error(t, err)
+				assert.ErrorContains(t, err, "replaceAll: length of result")
+				if test.size != 0 {
+					assert.ErrorContains(t, err, fmt.Sprintf("(%d)", test.size))
+				}
+				assert.Nil(t, r)
+				return
+			}
+			require.NoError(t, err)
+			rs, ok := r.(rideString)
+			require.True(t, ok)
+			assert.LessOrEqual(t, len(rs), limit)
+			assert.Equal(t, rideString(test.expected), rs)
+		})
+	}
+}
+
 func TestReplaceFirstResultLimit(t *testing.T) {
 	const limit = proto.MaxDataEntryValueSize // Scala DataEntryValueMax, 32,767 bytes.
 	rep := strings.Repeat

@@ -106,6 +106,7 @@ func (db *diffBalance) effectiveBalance() (int64, error) {
 	return common.SubInt(v2, db.deposit)
 }
 
+// toFullWavesBalance returns the full Waves balance with the generating balance before the boost by the recorded work.
 func (db *diffBalance) toFullWavesBalance(lightNodeActivated bool) (*proto.FullWavesBalance, error) {
 	eff, err := db.effectiveBalance()
 	if err != nil {
@@ -474,6 +475,12 @@ func (ds *diffState) findDeleteFromDataEntryByKey(key string, address proto.Wave
 		}
 	}
 	return nil
+}
+
+// changedDataEntry implements types.ChangedDataEntryGetter.
+func (ds *diffState) changedDataEntry(address proto.WavesAddress, key string) (proto.DataEntry, bool) {
+	entry, ok := ds.data[dataEntryKey{key, address}]
+	return entry, ok
 }
 
 func (ds *diffState) putDataEntry(entry proto.DataEntry, address proto.WavesAddress) {

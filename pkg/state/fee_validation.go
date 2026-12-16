@@ -23,6 +23,8 @@ const (
 	oneWavesInFeeUnits                  = 1000 // 1 Waves.
 	scriptExtraFeeInFeeUnits            = 4
 	setScriptTransactionV6FeeInFeeUnits = 1
+	// reducedFeeDivisor reduces the fee of NFT issue, and after BlockV5 activation of reissue and sponsorship.
+	reducedFeeDivisor = 1000
 
 	scriptExtraFee = scriptExtraFeeInFeeUnits * FeeUnit
 )
@@ -51,10 +53,11 @@ var feeConstants = map[proto.TransactionType]uint64{
 }
 
 type feeValidationParams struct {
-	stor            *blockchainEntitiesStorage
-	settings        *settings.BlockchainSettings
-	txAssets        *txAssets
-	rideV5Activated bool
+	stor             *blockchainEntitiesStorage
+	settings         *settings.BlockchainSettings
+	txAssets         *txAssets
+	rideV5Activated  bool
+	rideV10Activated bool
 }
 
 type assetParams struct {
@@ -105,8 +108,48 @@ func isSmartAssetsFree(tx proto.Transaction, rideV5Activated bool) (bool, error)
 	}
 }
 
-// minFeeInUnits returns minimal fee in units and error
+// minFeeInUnits returns minimal fee in units and error.
+// It is the fee of the transaction type plus the fee for the size of transaction proofs after Ride V10 activation.
 func minFeeInUnits(params *feeValidationParams, tx proto.Transaction) (uint64, error) {
+	typeFee, err := typeFeeInUnits(params, tx)
+	if err != nil {
+		return 0, err
+	}
+	proofFee, err := proofFeeInUnits(tx, params.rideV10Activated)
+	if err != nil {
+		return 0, err
+	}
+	return typeFee + proofFee, nil
+}
+
+// proofFeeInUnits returns the additional fee in units for the transaction proofs. After Ride V10 activation, if the
+// total size of the transaction proofs exceeds the size of 8 legacy 64-byte proofs (512 bytes), (total - 1) / 1024
+// units are charged, i.e. one unit for each started KiB of proofs beyond the first one. Transactions without proofs
+// are not charged. It mirrors Scala FeeValidation.proofFeeUnits.
+func proofFeeInUnits(tx proto.Transaction, rideV10Activated bool) (uint64, error) {
+	if !rideV10Activated {
+		return 0, nil
+	}
+	proofs, ok, err := transactionProofs(tx)
+	if err != nil {
+		return 0, err
+	}
+	if !ok || proofs == nil {
+		return 0, nil
+	}
+	total := 0
+	for _, p := range proofs.Proofs {
+		total += len(p)
+	}
+	const freeProofsSize = proto.MaxProofsCount * proto.LegacyMaxProofSize
+	if total <= freeProofsSize {
+		return 0, nil
+	}
+	return uint64((total - 1) / proto.KiB), nil
+}
+
+// typeFeeInUnits returns minimal fee in units for the transaction type, without the fee for the proofs.
+func typeFeeInUnits(params *feeValidationParams, tx proto.Transaction) (uint64, error) {
 	txType := tx.GetTypeInfo().Type
 	baseFee, ok := feeConstants[txType]
 	if !ok {
@@ -115,29 +158,7 @@ func minFeeInUnits(params *feeValidationParams, tx proto.Transaction) (uint64, e
 	fee := baseFee
 	switch txType {
 	case proto.IssueTransaction:
-		var ap assetParams
-		switch itx := tx.(type) {
-		case *proto.IssueWithSig:
-			if itx.Quantity > math.MaxInt64 {
-				return 0, errors.New("quantity is too big")
-			}
-			ap = assetParams{int64(itx.Quantity), int32(itx.Decimals), itx.Reissuable}
-		case *proto.IssueWithProofs:
-			if itx.Quantity > math.MaxInt64 {
-				return 0, errors.New("quantity is too big")
-			}
-			ap = assetParams{int64(itx.Quantity), int32(itx.Decimals), itx.Reissuable}
-		default:
-			return 0, errors.New("failed to convert interface to Issue transaction")
-		}
-		nft, err := isNFT(params.stor.features, ap)
-		if err != nil {
-			return 0, err
-		}
-		if nft {
-			return fee / 1000, nil
-		}
-		return fee, nil
+		return issueFeeInUnits(params, tx, baseFee)
 	case proto.MassTransferTransaction:
 		mtx, ok := tx.(*proto.MassTransferWithProofs)
 		if !ok {
@@ -145,81 +166,30 @@ func minFeeInUnits(params *feeValidationParams, tx proto.Transaction) (uint64, e
 		}
 		fee += uint64((len(mtx.Transfers) + 1) / 2)
 	case proto.DataTransaction:
-		dtx, ok := tx.(*proto.DataWithProofs)
-		if !ok {
-			return 0, errors.New("failed to convert interface to DataTransaction")
-		}
-		smartAccountsActive, err := params.stor.features.newestIsActivated(int16(settings.SmartAccounts))
+		dataFee, err := dataFeeInUnits(params, tx)
 		if err != nil {
 			return 0, err
 		}
-		isRideV6Activated, err := params.stor.features.newestIsActivated(int16(settings.RideV6))
-		if err != nil {
-			return 0, err
-		}
-		var (
-			scheme         = params.settings.AddressSchemeCharacter
-			dtxBytesForFee int
-		)
-		switch {
-		case isRideV6Activated:
-			dtxBytesForFee = dtx.Entries.PayloadSize()
-		case proto.IsProtobufTx(tx):
-			dtxBytesForFee = dtx.ProtoPayloadSize()
-		case smartAccountsActive:
-			dtxBytes, err := proto.MarshalTxBody(scheme, dtx)
-			if err != nil {
-				return 0, err
-			}
-			dtxBytesForFee = len(dtxBytes)
-		default:
-			dtxBytes, err := dtx.MarshalBinary(scheme)
-			if err != nil {
-				return 0, err
-			}
-			dtxBytesForFee = len(dtxBytes)
-		}
-		if dtxBytesForFee < 0 {
-			panic(fmt.Sprintf("BUG, CREATE REPORT: dataTx bytes size (%d) must not be lower than zero", dtxBytesForFee))
-		}
-		fee += uint64((dtxBytesForFee - 1) / 1024)
+		fee += dataFee
 	case proto.ReissueTransaction, proto.SponsorshipTransaction:
 		blockV5Activated, err := params.stor.features.newestIsActivated(int16(settings.BlockV5))
 		if err != nil {
 			return 0, err
 		}
 		if blockV5Activated {
-			return fee / 1000, nil
+			return fee / reducedFeeDivisor, nil
 		}
 	case proto.SetScriptTransaction:
-		isRideV6Activated, err := params.stor.features.newestIsActivated(int16(settings.RideV6))
+		var err error
+		fee, err = setScriptFeeInUnits(params, tx, baseFee)
 		if err != nil {
 			return 0, err
 		}
-		if !isRideV6Activated {
-			break
-		}
-		fee = setScriptTransactionV6FeeInFeeUnits
-		stx, ok := tx.(*proto.SetScriptWithProofs)
-		if !ok {
-			return 0, errors.New("failed to convert interface to SetScriptTransaction")
-		}
-
-		stxBytesForFee := len(stx.Script)
-
-		fee += uint64((stxBytesForFee - 1) / proto.KiB)
 	case proto.EthereumMetamaskTransaction:
-		ethTx, ok := tx.(*proto.EthereumTransaction)
-		if !ok {
-			return 0, errors.New("failed to convert interface to EthereumTransaction")
-		}
-		switch kind := ethTx.TxKind.(type) {
-		case *proto.EthereumTransferWavesTxKind, *proto.EthereumTransferAssetsErc20TxKind:
-			fee = feeConstants[proto.TransferTransaction]
-		case *proto.EthereumInvokeScriptTxKind:
-			fee = feeConstants[proto.InvokeScriptTransaction]
-		default:
-			return 0, errors.Errorf("unknown ethereum tx kind (%T)", kind)
+		var err error
+		fee, err = ethereumFeeInUnits(tx)
+		if err != nil {
+			return 0, err
 		}
 	case proto.GenesisTransaction, proto.PaymentTransaction, proto.TransferTransaction, proto.BurnTransaction,
 		proto.ExchangeTransaction, proto.LeaseTransaction, proto.LeaseCancelTransaction, proto.CreateAliasTransaction,
@@ -233,6 +203,109 @@ func minFeeInUnits(params *feeValidationParams, tx proto.Transaction) (uint64, e
 		return 0, errors.Errorf("zero fee allowed only for genesis transaction, but not for tx with type (%d)", txType)
 	}
 	return fee, nil
+}
+
+// issueFeeInUnits returns the fee in units of an issue transaction, which is reduced for NFT.
+func issueFeeInUnits(params *feeValidationParams, tx proto.Transaction, baseFee uint64) (uint64, error) {
+	var ap assetParams
+	switch itx := tx.(type) {
+	case *proto.IssueWithSig:
+		if itx.Quantity > math.MaxInt64 {
+			return 0, errors.New("quantity is too big")
+		}
+		ap = assetParams{int64(itx.Quantity), int32(itx.Decimals), itx.Reissuable}
+	case *proto.IssueWithProofs:
+		if itx.Quantity > math.MaxInt64 {
+			return 0, errors.New("quantity is too big")
+		}
+		ap = assetParams{int64(itx.Quantity), int32(itx.Decimals), itx.Reissuable}
+	default:
+		return 0, errors.New("failed to convert interface to Issue transaction")
+	}
+	nft, err := isNFT(params.stor.features, ap)
+	if err != nil {
+		return 0, err
+	}
+	if nft {
+		return baseFee / reducedFeeDivisor, nil
+	}
+	return baseFee, nil
+}
+
+// dataFeeInUnits returns the additional fee in units for the payload of a data transaction.
+func dataFeeInUnits(params *feeValidationParams, tx proto.Transaction) (uint64, error) {
+	dtx, ok := tx.(*proto.DataWithProofs)
+	if !ok {
+		return 0, errors.New("failed to convert interface to DataTransaction")
+	}
+	smartAccountsActive, err := params.stor.features.newestIsActivated(int16(settings.SmartAccounts))
+	if err != nil {
+		return 0, err
+	}
+	isRideV6Activated, err := params.stor.features.newestIsActivated(int16(settings.RideV6))
+	if err != nil {
+		return 0, err
+	}
+	var (
+		scheme         = params.settings.AddressSchemeCharacter
+		dtxBytesForFee int
+	)
+	switch {
+	case isRideV6Activated:
+		dtxBytesForFee = dtx.Entries.PayloadSize()
+	case proto.IsProtobufTx(tx):
+		dtxBytesForFee = dtx.ProtoPayloadSize()
+	case smartAccountsActive:
+		dtxBytes, mErr := proto.MarshalTxBody(scheme, dtx)
+		if mErr != nil {
+			return 0, mErr
+		}
+		dtxBytesForFee = len(dtxBytes)
+	default:
+		dtxBytes, mErr := dtx.MarshalBinary(scheme)
+		if mErr != nil {
+			return 0, mErr
+		}
+		dtxBytesForFee = len(dtxBytes)
+	}
+	if dtxBytesForFee < 0 {
+		panic(fmt.Sprintf("BUG, CREATE REPORT: dataTx bytes size (%d) must not be lower than zero", dtxBytesForFee))
+	}
+	return uint64((dtxBytesForFee - 1) / proto.KiB), nil
+}
+
+// setScriptFeeInUnits returns the fee in units of a set script transaction, which depends on the script size
+// after Ride V6 activation.
+func setScriptFeeInUnits(params *feeValidationParams, tx proto.Transaction, baseFee uint64) (uint64, error) {
+	isRideV6Activated, err := params.stor.features.newestIsActivated(int16(settings.RideV6))
+	if err != nil {
+		return 0, err
+	}
+	if !isRideV6Activated {
+		return baseFee, nil
+	}
+	stx, ok := tx.(*proto.SetScriptWithProofs)
+	if !ok {
+		return 0, errors.New("failed to convert interface to SetScriptTransaction")
+	}
+	stxBytesForFee := len(stx.Script)
+	return setScriptTransactionV6FeeInFeeUnits + uint64((stxBytesForFee-1)/proto.KiB), nil
+}
+
+// ethereumFeeInUnits returns the fee in units of an Ethereum transaction, which depends on its kind.
+func ethereumFeeInUnits(tx proto.Transaction) (uint64, error) {
+	ethTx, ok := tx.(*proto.EthereumTransaction)
+	if !ok {
+		return 0, errors.New("failed to convert interface to EthereumTransaction")
+	}
+	switch kind := ethTx.TxKind.(type) {
+	case *proto.EthereumTransferWavesTxKind, *proto.EthereumTransferAssetsErc20TxKind:
+		return feeConstants[proto.TransferTransaction], nil
+	case *proto.EthereumInvokeScriptTxKind:
+		return feeConstants[proto.InvokeScriptTransaction], nil
+	default:
+		return 0, errors.Errorf("unknown ethereum tx kind (%T)", kind)
+	}
 }
 
 type txCosts struct {

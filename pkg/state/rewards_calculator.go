@@ -42,6 +42,19 @@ const (
 	adjustedRemainderDivider            = 6
 )
 
+// Block reward distribution parameters of feature 27 "ProvenInference". The guaranteed miner reward and
+// the maximum share of the XTN buy-back address are the same as of feature 26.
+const (
+	feature27FullReward = 30 * proto.PriceConstant
+	feature27DAOReward  = 20 * proto.PriceConstant
+
+	// The DAO address receives 10/11 and the XTN buy-back address receives 1/11 of the block reward left
+	// after the guaranteed miner reward.
+	feature27DAORemainderDividend        = 10
+	feature27XTNBuybackRemainderDividend = 1
+	feature27RemainderDivider            = 11
+)
+
 // fraction is a part of a value. Its apply method reproduces the rounding of the Scala node's
 // BlockDiffer.Fraction: the value is divided first and only then multiplied.
 type fraction struct {
@@ -62,7 +75,7 @@ const currentBlockRewardPartDivider = 3
 var currentBlockRewardPart = fraction{dividend: 1, divider: currentBlockRewardPartDivider}
 
 // rewardDistribution describes how the block reward is split between the miner, the DAO address and the
-// XTN buy-back address once feature 20 "CappedRewards" is activated.
+// XTN buy-back address once feature 20 "CappedRewards" or feature 27 "ProvenInference" is activated.
 type rewardDistribution struct {
 	// fullReward is the block reward at which both the DAO and the XTN buy-back addresses receive their
 	// maximum shares.
@@ -105,6 +118,20 @@ var (
 		},
 		xtnBuybackRemainderPart: fraction{
 			dividend: adjustedXTNBuybackRemainderDividend, divider: adjustedRemainderDivider,
+		},
+	}
+	// feature27Distribution is 20 (DAO) / 8 (miner) / 2 (XTN buy-back) at the block reward of 30 WAVES,
+	// used after the activation of feature 27 "ProvenInference".
+	feature27Distribution = rewardDistribution{
+		fullReward:            feature27FullReward,
+		guaranteedMinerReward: adjustedGuaranteedMinerReward,
+		maxDAOReward:          feature27DAOReward,
+		maxXTNBuybackReward:   adjustedXTNBuybackReward,
+		daoRemainderPart: fraction{
+			dividend: feature27DAORemainderDividend, divider: feature27RemainderDivider,
+		},
+		xtnBuybackRemainderPart: fraction{
+			dividend: feature27XTNBuybackRemainderDividend, divider: feature27RemainderDivider,
 		},
 	}
 )
@@ -193,6 +220,23 @@ func (c *rewardCalculator) calculateRewards(
 	return payouts, nil
 }
 
+// uncappedScriptRewards returns the block reward as Ride scripts see it before the activation of feature 20.
+// Every configured address has one third of the reward and the generator has the rest. It reproduces the Scala node
+// (WavesEnvironment.getRewards), which ignores here the boost of feature 23, the XTN buy-back cessation of feature 21
+// and the distribution of feature 27, and doesn't skip zero rewards.
+func (c *rewardCalculator) uncappedScriptRewards(generator proto.WavesAddress, reward uint64) proto.Rewards {
+	part := currentBlockRewardPart.apply(reward)
+	rewards := make(proto.Rewards, 0, maxRewardPayoutsCount)
+	minerReward := reward
+	for _, addr := range []*proto.WavesAddress{c.settings.DAOAddress, c.settings.XTNBuybackAddress} {
+		if addr != nil {
+			rewards = append(rewards, proto.NewReward(*addr, part))
+			minerReward -= part
+		}
+	}
+	return append(rewards, proto.NewReward(generator, minerReward))
+}
+
 func (c *rewardCalculator) applyToDiff(
 	diff txDiff, generator proto.WavesAddress, height proto.Height, reward uint64,
 ) error {
@@ -216,6 +260,10 @@ func (c *rewardCalculator) applyToDiff(
 
 // shares splits the block reward between the miner, the DAO address and the XTN buy-back address at the given height.
 func (c *rewardCalculator) shares(height proto.Height, reward uint64, daoTaken, xtnBuybackTaken bool) rewardShares {
+	// Feature 27 has its own distribution that doesn't depend on the state of features 19, 20 and 26.
+	if c.activatedAt(settings.ProvenInference, height) {
+		return feature27Distribution.shares(reward, daoTaken, xtnBuybackTaken)
+	}
 	// Give the full reward to the miner if feature 19 is not activated at the PROVIDED height.
 	if !c.activatedAt(settings.BlockRewardDistribution, height) {
 		return rewardShares{miner: reward}
@@ -238,14 +286,16 @@ func (c *rewardCalculator) isXTNBuybackCeased(height proto.Height) bool {
 		// If feature 21 is not activated we don't have to check the minBuyBackPeriod, so we can return false.
 		return false
 	}
-	// If feature 21 is activated we have to check that the required number of blocks passed since the activation
-	// of feature 19. To do so we subtract minBuyBackPeriod from the block height and check that feature 19 was
-	// activated at the resulting height.
-	// If feature 19 was activated at or before the start of the period it means that we can cease XTN buy-back.
+	// If feature 21 is activated we have to check that the required number of blocks passed since the start of the
+	// distribution, which is the earlier of the activations of features 19 and 27. To do so we subtract
+	// minBuyBackPeriod from the block height and check that any of the features was activated at the resulting height.
+	// If so, the whole period has passed and we can cease XTN buy-back.
 	if height <= c.settings.MinXTNBuyBackPeriod {
 		return false
 	}
-	return c.activatedAt(settings.BlockRewardDistribution, height-c.settings.MinXTNBuyBackPeriod)
+	periodStart := height - c.settings.MinXTNBuyBackPeriod
+	return c.activatedAt(settings.BlockRewardDistribution, periodStart) ||
+		c.activatedAt(settings.ProvenInference, periodStart)
 }
 
 func (c *rewardCalculator) activatedAt(feature settings.Feature, height proto.Height) bool {
@@ -255,9 +305,10 @@ func (c *rewardCalculator) activatedAt(feature settings.Feature, height proto.He
 func rewardMultiplier(
 	s *settings.BlockchainSettings, f featuresStateForRewardsCalculator, h proto.Height,
 ) (uint64, error) {
-	// Feature 26 "Adjusted Block Reward Distribution" supersedes feature 23: the block reward it votes
-	// on is already the full amount issued per block, so no multiplication is applied anymore.
-	if f.newestIsActivatedAtHeight(int16(settings.AdjustedBlockRewardDistribution), h) {
+	// Feature 26 "Adjusted Block Reward Distribution" and feature 27 "Proven Inference" supersede feature 23: the
+	// block reward voted on is already the full amount issued per block, so no multiplication is applied anymore.
+	if f.newestIsActivatedAtHeight(int16(settings.ProvenInference), h) ||
+		f.newestIsActivatedAtHeight(int16(settings.AdjustedBlockRewardDistribution), h) {
 		return defaultRewardMultiplier, nil
 	}
 	// Feature 23 "Boost Block Reward" is working only for `BlockRewardBoostPeriod` count of blocks. We have to check

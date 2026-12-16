@@ -978,6 +978,44 @@ func catalogueV9() map[string]int {
 	return m
 }
 
+func functionsV10() map[string]string {
+	m := functionsV9()
+	m["904"] = "mlDsa44Verify"
+	m["905"] = "mlDsa65Verify"
+	m["906"] = "mlDsa87Verify"
+	m["907"] = "tdxQuoteCollateralKeys"
+	m["908"] = "verifyTdxQuote"
+	m["909"] = "ed25519Verify"
+	m["910"] = "parseDstackMrConfig"
+	m["911"] = "validateX509Crl"
+	m["912"] = "dcapIssuerRole"
+	m["913"] = "parseDcapCollateralMetadata"
+	m["914"] = "validateCertificateChainOffline"
+	m["1010"] = "generationPeriod"
+	m["1011"] = "isCommittedGenerator"
+	constructorsFunctions(ast.LibV10, m)
+	return m
+}
+
+func catalogueV10() map[string]int {
+	m := catalogueV9()
+	m["904"] = 250  // New function mlDsa44Verify
+	m["905"] = 350  // New function mlDsa65Verify
+	m["906"] = 450  // New function mlDsa87Verify
+	m["907"] = 1000 // New function tdxQuoteCollateralKeys
+	m["908"] = 3000 // New function verifyTdxQuote
+	m["909"] = 500  // New function ed25519Verify
+	m["910"] = 500  // New function parseDstackMrConfig
+	m["911"] = 500  // New function validateX509Crl
+	m["912"] = 100  // New function dcapIssuerRole
+	m["913"] = 500  // New function parseDcapCollateralMetadata
+	m["914"] = 43   // New function validateCertificateChainOffline
+	m["1010"] = 5   // New function generationPeriod
+	m["1011"] = 10  // New function isCommittedGenerator
+	constructorsCatalogue(ast.LibV10, m)
+	return m
+}
+
 func evaluationCatalogueBuilder(
 	libVer ast.LibraryVersion,
 	catalogue func() map[string]int,
@@ -1080,6 +1118,14 @@ func evaluationCatalogueV9EvaluatorV1() map[string]int {
 
 func evaluationCatalogueV9EvaluatorV2() map[string]int {
 	return evaluationCatalogueEvaluatorV2Builder(ast.LibV9, catalogueV9)
+}
+
+func evaluationCatalogueV10EvaluatorV1() map[string]int {
+	return evaluationCatalogueEvaluatorV1Builder(ast.LibV10, catalogueV10)
+}
+
+func evaluationCatalogueV10EvaluatorV2() map[string]int {
+	return evaluationCatalogueEvaluatorV2Builder(ast.LibV10, catalogueV10)
 }
 
 func constructorsFromConstants(m map[string]string, c map[string]constantDescription) {
@@ -1215,6 +1261,8 @@ func GenerateFunctions(fn string) {
 		evaluationCatalogueV8EvaluatorV2())
 	createFunctionsList(cd, "V9", functionsV9(), catalogueV9(), evaluationCatalogueV9EvaluatorV1(),
 		evaluationCatalogueV9EvaluatorV2())
+	createFunctionsList(cd, "V10", functionsV10(), catalogueV10(), evaluationCatalogueV10EvaluatorV1(),
+		evaluationCatalogueV10EvaluatorV2())
 	if err := cd.Save(fn); err != nil {
 		panic(err)
 	}

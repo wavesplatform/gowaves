@@ -184,6 +184,14 @@ func (s *nativeBenchState) NewestBlockInfoByHeight(proto.Height) (*proto.BlockIn
 	return s.blockInfo, nil
 }
 
+func (s *nativeBenchState) NewestGenerationPeriodOf(proto.Height) (proto.Height, proto.Height, bool, error) {
+	return nativeBenchHeight - 3, nativeBenchHeight + 4, true, nil
+}
+
+func (s *nativeBenchState) NewestIsCommittedGenerator(proto.WavesAddress, proto.Height) (bool, error) {
+	return true, nil
+}
+
 // nativeBenchFixture holds the accounts, transactions and the environment shared by the benchmark cases.
 type nativeBenchFixture struct {
 	accounts evaluatorBenchAccounts
@@ -369,6 +377,7 @@ func nativeBenchCases(tb testing.TB, f *nativeBenchFixture) []nativeBenchCase {
 	cases = append(cases, nativeBenchHashCases()...)
 	cases = append(cases, nativeBenchSignatureCases(tb, f, a)...)
 	cases = append(cases, nativeBenchCryptoCases(tb)...)
+	cases = append(cases, nativeBenchDCAPCases(tb)...)
 	cases = append(cases, nativeBenchConstructorCases(tb, a)...)
 	return cases
 }
@@ -717,6 +726,8 @@ func nativeBenchStateCases(tb testing.TB, f *nativeBenchFixture, a nativeBenchAr
 		{fn: assetInfoV4, args: []rideType{a.asset}},
 		{fn: blockInfoByHeight, args: []rideType{rideInt(nativeBenchHeight - 1)}},
 		{fn: calculateDelay, args: []rideType{a.address, rideInt(nativeBenchBalance)}},
+		{fn: generationPeriod, args: []rideType{rideInt(nativeBenchHeight)}},
+		{fn: isCommittedGenerator, args: []rideType{a.address, rideInt(nativeBenchHeight)}},
 		{fn: intFromSelfState, args: []rideType{key}},
 		{fn: booleanFromSelfState, args: []rideType{key}},
 		{fn: bytesFromSelfState, args: []rideType{key}},
@@ -921,6 +932,18 @@ func nativeBenchCryptoCases(tb testing.TB) []nativeBenchCase {
 		bn256Groth16Verify_13, bn256Groth16Verify_14, bn256Groth16Verify_15,
 	} {
 		cases = append(cases, nativeBenchCase{fn: fn, args: bnArgs})
+	}
+	for _, tc := range mlDSARideTestCases() {
+		for _, v := range []struct {
+			variant string
+			msg     rideByteVector
+		}{
+			{"small", rideByteVector("gowaves ML-DSA benchmark message")},
+			{"large", repeatedBytes(proto.MaxDataWithProofsBytes)},
+		} {
+			sig, pk := mlDSASign(tb, tc.params, v.msg)
+			cases = append(cases, nativeBenchCase{fn: tc.fn, variant: v.variant, args: []rideType{v.msg, sig, pk}})
+		}
 	}
 	return cases
 }

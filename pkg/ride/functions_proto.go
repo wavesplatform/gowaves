@@ -19,6 +19,7 @@ import (
 
 	"github.com/wavesplatform/gowaves/pkg/consensus"
 	"github.com/wavesplatform/gowaves/pkg/crypto"
+	"github.com/wavesplatform/gowaves/pkg/crypto/dcap"
 	"github.com/wavesplatform/gowaves/pkg/keyvalue"
 	"github.com/wavesplatform/gowaves/pkg/proto"
 	"github.com/wavesplatform/gowaves/pkg/ride/ast"
@@ -1082,8 +1083,9 @@ func validateCertChain(_ environment, args ...rideType) (rideType, error) {
 	if !ok {
 		return nil, fmt.Errorf("validateCertChain: unexpected type '%s' of second argument", args[1].instanceOf())
 	}
-	if len(cl) == 0 {
-		return nil, fmt.Errorf("validateCertChain: certificates chain must contain at least one certificate")
+	const minCertsInChain = 2
+	if len(cl) < minCertsInChain {
+		return nil, fmt.Errorf("validateCertChain: certificates chain must contain at least two certificates")
 	}
 	const maxCertsInChain = 5
 	if len(cl) > maxCertsInChain {
@@ -1165,6 +1167,347 @@ func secP256Verify(_ environment, args ...rideType) (rideType, error) {
 		return nil, fmt.Errorf("secP256Verify: %w", err)
 	}
 	return rideBoolean(ok), nil
+}
+
+func mlDsa44Verify(_ environment, args ...rideType) (rideType, error) {
+	return mlDSAVerify("mlDsa44Verify", crypto.MLDSA44, args...)
+}
+
+func mlDsa65Verify(_ environment, args ...rideType) (rideType, error) {
+	return mlDSAVerify("mlDsa65Verify", crypto.MLDSA65, args...)
+}
+
+func mlDsa87Verify(_ environment, args ...rideType) (rideType, error) {
+	return mlDSAVerify("mlDsa87Verify", crypto.MLDSA87, args...)
+}
+
+// mlDSAVerify verifies an ML-DSA signature (FIPS 204, pure mode, empty context) of the given level.
+// Arguments are the message, the signature and the public key, all ByteVector.
+// As in Scala, the message size limit is checked first and fails the evaluation;
+// a signature or public key of a wrong size gives false.
+func mlDSAVerify(name string, level crypto.MLDSALevel, args ...rideType) (rideType, error) {
+	const numberOfArgs = 3
+	if err := checkArgs(args, numberOfArgs); err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	msg, ok := args[0].(rideByteVector)
+	if !ok {
+		return nil, fmt.Errorf("%s: unexpected type '%s' of first argument", name, args[0].instanceOf())
+	}
+	sig, ok := args[1].(rideByteVector)
+	if !ok {
+		return nil, fmt.Errorf("%s: unexpected type '%s' of second argument", name, args[1].instanceOf())
+	}
+	pk, ok := args[2].(rideByteVector)
+	if !ok {
+		return nil, fmt.Errorf("%s: unexpected type '%s' of third argument", name, args[2].instanceOf())
+	}
+	const (
+		maxMessageSize = proto.MaxDataWithProofsBytes
+		bytesInKB      = 1024
+	)
+	if l := len(msg); l > maxMessageSize {
+		return nil, fmt.Errorf("%s: Invalid message size = %d bytes, must be not greater than %d KB",
+			name, l, maxMessageSize/bytesInKB)
+	}
+	// crypto.MLDSAVerify returns false for a signature or public key of a wrong size.
+	return rideBoolean(crypto.MLDSAVerify(level, msg, sig, pk)), nil
+}
+
+// Size limits of the Ride V10 DCAP and X.509 functions, as in Scala CryptoContext.
+const (
+	maxEd25519MessageSize       = 8192
+	maxDstackMrConfigSize       = 1024
+	maxX509CRLFunctionInputSize = 32768
+	maxDcapIssuerCertSize       = 4096
+	maxDcapCollateralBodySize   = 8192
+)
+
+// ed25519Verify checks an Ed25519 signature with the cofactored rule of BouncyCastle that Scala uses, see
+// crypto.Ed25519VerifyCofactored. Arguments are message, signature and public key, all ByteVector.
+// A message longer than 8192 bytes, a signature other than 64 bytes or a key other than 32 bytes gives false.
+// It has nothing in common with sigVerify, which checks Curve25519 signatures.
+func ed25519Verify(_ environment, args ...rideType) (rideType, error) {
+	const name, numberOfArgs = "ed25519Verify", 3
+	if err := checkArgs(args, numberOfArgs); err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	msg, ok := args[0].(rideByteVector)
+	if !ok {
+		return nil, fmt.Errorf("%s: unexpected type '%s' of first argument", name, args[0].instanceOf())
+	}
+	sig, ok := args[1].(rideByteVector)
+	if !ok {
+		return nil, fmt.Errorf("%s: unexpected type '%s' of second argument", name, args[1].instanceOf())
+	}
+	pk, ok := args[2].(rideByteVector)
+	if !ok {
+		return nil, fmt.Errorf("%s: unexpected type '%s' of third argument", name, args[2].instanceOf())
+	}
+	if len(msg) > maxEd25519MessageSize {
+		return rideBoolean(false), nil
+	}
+	// crypto.Ed25519VerifyCofactored returns false for a signature or public key of a wrong size.
+	return rideBoolean(crypto.Ed25519VerifyCofactored(msg, sig, pk)), nil
+}
+
+// parseDstackMrConfig reads a dstack MR config JSON document of at most 1024 bytes and returns the tuple of
+// the compose hash and the key provider id.
+func parseDstackMrConfig(_ environment, args ...rideType) (rideType, error) {
+	const name = "parseDstackMrConfig"
+	if err := checkArgs(args, 1); err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	doc, ok := args[0].(rideByteVector)
+	if !ok {
+		return nil, fmt.Errorf("%s: unexpected type '%s' of argument", name, args[0].instanceOf())
+	}
+	if len(doc) > maxDstackMrConfigSize {
+		return nil, fmt.Errorf("%s: Dstack MR config exceeds %d bytes", name, maxDstackMrConfigSize)
+	}
+	composeHash, keyProviderID, err := dcap.ParseDstackMrConfig(doc)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	return tuple2{el1: rideByteVector(composeHash), el2: rideByteVector(keyProviderID)}, nil
+}
+
+// validateX509Crl checks a DER CRL against the DER certificate of its issuer at the given time in milliseconds,
+// both at most 32768 bytes, and returns the tuple of the CRL number, nextUpdate and thisUpdate.
+func validateX509Crl(_ environment, args ...rideType) (rideType, error) {
+	const (
+		name         = "validateX509Crl"
+		numberOfArgs = 3
+	)
+	if err := checkArgs(args, numberOfArgs); err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	crl, ok := args[0].(rideByteVector)
+	if !ok {
+		return nil, fmt.Errorf("%s: unexpected type '%s' of first argument", name, args[0].instanceOf())
+	}
+	issuer, ok := args[1].(rideByteVector)
+	if !ok {
+		return nil, fmt.Errorf("%s: unexpected type '%s' of second argument", name, args[1].instanceOf())
+	}
+	ts, ok := args[2].(rideInt)
+	if !ok {
+		return nil, fmt.Errorf("%s: unexpected type '%s' of third argument", name, args[2].instanceOf())
+	}
+	if len(crl) > maxX509CRLFunctionInputSize || len(issuer) > maxX509CRLFunctionInputSize {
+		return nil, fmt.Errorf("%s: CRL or issuer certificate exceeds %d bytes", name, maxX509CRLFunctionInputSize)
+	}
+	v, err := crypto.ValidateCRL(crl, issuer, int64(ts))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	return tuple3{el1: rideBigInt{v: v.Number}, el2: rideInt(v.NextUpdate), el3: rideInt(v.ThisUpdate)}, nil
+}
+
+// dcapIssuerRole classifies a DER certificate of at most 4096 bytes as an Intel DCAP issuer and returns
+// "pckPlatform", "pckProcessor" or "tcbSigning".
+func dcapIssuerRole(_ environment, args ...rideType) (rideType, error) {
+	const name = "dcapIssuerRole"
+	if err := checkArgs(args, 1); err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	der, ok := args[0].(rideByteVector)
+	if !ok {
+		return nil, fmt.Errorf("%s: unexpected type '%s' of argument", name, args[0].instanceOf())
+	}
+	if len(der) > maxDcapIssuerCertSize {
+		return nil, fmt.Errorf("%s: Issuer certificate exceeds %d bytes", name, maxDcapIssuerCertSize)
+	}
+	role, err := dcap.IssuerRole(der)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	return rideString(role), nil
+}
+
+// parseDcapCollateralMetadata reads the signed body of at most 8192 bytes of a TDX TCB Info (kind 0) or TD QE
+// Identity (kind 1) and returns the tuple of the FMSPC, the TCB evaluation data number, the issue date and
+// the next update date, the dates in milliseconds.
+func parseDcapCollateralMetadata(_ environment, args ...rideType) (rideType, error) {
+	const name = "parseDcapCollateralMetadata"
+	if err := checkArgs(args, 2); err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	kind, ok := args[0].(rideInt)
+	if !ok {
+		return nil, fmt.Errorf("%s: unexpected type '%s' of first argument", name, args[0].instanceOf())
+	}
+	body, ok := args[1].(rideByteVector)
+	if !ok {
+		return nil, fmt.Errorf("%s: unexpected type '%s' of second argument", name, args[1].instanceOf())
+	}
+	if len(body) > maxDcapCollateralBodySize {
+		return nil, fmt.Errorf("%s: DCAP collateral body exceeds %d bytes", name, maxDcapCollateralBodySize)
+	}
+	m, err := dcap.ParseCollateralMetadata(int64(kind), body)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	return tuple4{
+		el1: rideByteVector(m.FMSPC),
+		el2: rideInt(m.EvaluationNumber),
+		el3: rideInt(m.IssueDate),
+		el4: rideInt(m.NextUpdate),
+	}, nil
+}
+
+// validateCertificateChainOffline checks a chain of one to five DER certificates, leaf first and trust anchor
+// last, with one CRL fewer than certificates, at the given time in milliseconds, and returns the 64-byte P-256
+// key of the leaf. The list checks are those Scala shares with validateCertChain, except that one certificate
+// is allowed; the sizes of the items are checked by crypto.ValidateCertificateChainOffline.
+func validateCertificateChainOffline(_ environment, args ...rideType) (rideType, error) {
+	const (
+		name         = "validateCertificateChainOffline"
+		numberOfArgs = 3
+	)
+	if err := checkArgs(args, numberOfArgs); err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	cl, ok := args[0].(rideList)
+	if !ok {
+		return nil, fmt.Errorf("%s: unexpected type '%s' of first argument", name, args[0].instanceOf())
+	}
+	rl, ok := args[1].(rideList)
+	if !ok {
+		return nil, fmt.Errorf("%s: unexpected type '%s' of second argument", name, args[1].instanceOf())
+	}
+	ts, ok := args[2].(rideInt)
+	if !ok {
+		return nil, fmt.Errorf("%s: unexpected type '%s' of third argument", name, args[2].instanceOf())
+	}
+	if len(cl) == 0 {
+		return nil, fmt.Errorf("%s: certificate chain must contain a trust anchor", name)
+	}
+	if len(cl) > crypto.MaxOfflineChainCertificates {
+		return nil, fmt.Errorf("%s: certificate chain can not contain more than %d certificates",
+			name, crypto.MaxOfflineChainCertificates)
+	}
+	if len(rl) != len(cl)-1 {
+		return nil, fmt.Errorf("%s: certificate chain contains %d certificates and requires %d CRLs, %d provided",
+			name, len(cl), len(cl)-1, len(rl))
+	}
+	certs, err := byteVectorListItems(cl)
+	if err != nil {
+		return nil, fmt.Errorf("%s: certificates: %w", name, err)
+	}
+	crls, err := byteVectorListItems(rl)
+	if err != nil {
+		return nil, fmt.Errorf("%s: CRLs: %w", name, err)
+	}
+	pk, err := crypto.ValidateCertificateChainOffline(certs, crls, int64(ts))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	return rideByteVector(pk), nil
+}
+
+// The size limits of the trust material of tdxQuoteCollateralKeys and verifyTdxQuote, as in Scala CryptoContext.
+// The limits of the quote and of the collateral bodies are checked by the dcap package.
+const (
+	maxTdxRootSize = 4096
+	maxTdxCRLSize  = 32768
+)
+
+// tdxArgs checks the argument count (at most seven), that the first numberOfArgs-1 arguments are ByteVector and
+// that the last one is Int, and returns them.
+func tdxArgs(name string, numberOfArgs int, args []rideType) ([][]byte, int64, error) {
+	if err := checkArgs(args, numberOfArgs); err != nil {
+		return nil, 0, fmt.Errorf("%s: %w", name, err)
+	}
+	positions := [...]string{"first", "second", "third", "fourth", "fifth", "sixth", "seventh"}
+	bvs := make([][]byte, numberOfArgs-1)
+	for i := range bvs {
+		b, ok := args[i].(rideByteVector)
+		if !ok {
+			return nil, 0, fmt.Errorf("%s: unexpected type '%s' of %s argument",
+				name, args[i].instanceOf(), positions[i])
+		}
+		bvs[i] = b
+	}
+	ts, ok := args[numberOfArgs-1].(rideInt)
+	if !ok {
+		return nil, 0, fmt.Errorf("%s: unexpected type '%s' of %s argument",
+			name, args[numberOfArgs-1].instanceOf(), positions[numberOfArgs-1])
+	}
+	return bvs, int64(ts), nil
+}
+
+// tdxQuoteCollateralKeys reads a TDX quote and returns the tuple of the FMSPC of its platform, the role of its PCK
+// CA ("pckPlatform" or "pckProcessor") and the 64-byte key of that CA, which tell the script which TCB Info and
+// PCK CRL to look up. The arguments are the quote, the DER root certificate (at most 4096 bytes), the DER root CRL
+// (at most 32768 bytes) and the time in milliseconds. Only the chain of the PCK CA is validated, see
+// dcap.CollateralKeys.
+func tdxQuoteCollateralKeys(_ environment, args ...rideType) (rideType, error) {
+	const (
+		name         = "tdxQuoteCollateralKeys"
+		numberOfArgs = 4
+	)
+	bvs, ts, err := tdxArgs(name, numberOfArgs, args)
+	if err != nil {
+		return nil, err
+	}
+	quote, root, rootCRL := bvs[0], bvs[1], bvs[2]
+	if len(root) > maxTdxRootSize || len(rootCRL) > maxTdxCRLSize {
+		return nil, fmt.Errorf("%s: Invalid TDX trust material size", name)
+	}
+	keys, err := dcap.CollateralKeys(quote, root, rootCRL, ts)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	return tuple3{
+		el1: rideByteVector(keys.FMSPC),
+		el2: rideString(keys.Role),
+		el3: rideByteVector(keys.PCKCAKey),
+	}, nil
+}
+
+// verifyTdxQuote verifies a TDX quote against Intel's collateral and returns its TdxQuoteReport. The arguments are
+// the quote, the DER root certificate (at most 4096 bytes), the DER root CRL and the DER PCK CRL (at most 32768
+// bytes each), the TCB Info and QE Identity bodies, and the time in milliseconds. The signatures of the two bodies
+// are not checked here; the script checks them before the call. See dcap.VerifyQuote for the steps.
+func verifyTdxQuote(_ environment, args ...rideType) (rideType, error) {
+	const (
+		name         = "verifyTdxQuote"
+		numberOfArgs = 7
+	)
+	bvs, ts, err := tdxArgs(name, numberOfArgs, args)
+	if err != nil {
+		return nil, err
+	}
+	quote, root, rootCRL, pckCRL, tcb, qe := bvs[0], bvs[1], bvs[2], bvs[3], bvs[4], bvs[5]
+	if len(root) > maxTdxRootSize || len(rootCRL) > maxTdxCRLSize || len(pckCRL) > maxTdxCRLSize {
+		return nil, fmt.Errorf("%s: Invalid TDX trust material size", name)
+	}
+	r, err := dcap.VerifyQuote(quote, root, rootCRL, pckCRL, tcb, qe, ts)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	// The fields of the report are slices of the quote; the copies keep the result independent of the argument.
+	return newRideTdxQuoteReport(
+		bytes.Clone(r.UserReportData),
+		bytes.Clone(r.MRTD),
+		bytes.Clone(r.RTMR0),
+		bytes.Clone(r.RTMR1),
+		bytes.Clone(r.RTMR2),
+		bytes.Clone(r.MRConfigID),
+	), nil
+}
+
+func byteVectorListItems(l rideList) ([][]byte, error) {
+	r := make([][]byte, len(l))
+	for i, item := range l {
+		b, ok := item.(rideByteVector)
+		if !ok {
+			return nil, fmt.Errorf("unexpected type '%s' of list item %d", item.instanceOf(), i)
+		}
+		r[i] = b
+	}
+	return r, nil
 }
 
 func checkMerkleProof(_ environment, args ...rideType) (rideType, error) {
@@ -1688,4 +2031,70 @@ func fullLease(env environment, args ...rideType) (rideType, error) {
 		return nil, errors.Wrap(err, "fullLease")
 	}
 	return rideLease, nil
+}
+
+// generationPeriod returns the tuple of the first and the last height of the generation period that contains
+// the height, or unit if there is no such period. As in Scala, unit is returned for a height that does not fit
+// into Int.
+func generationPeriod(env environment, args ...rideType) (rideType, error) {
+	const name = "generationPeriod"
+	if err := checkArgs(args, 1); err != nil {
+		return nil, errors.Wrap(err, name)
+	}
+	height, ok := args[0].(rideInt)
+	if !ok {
+		return nil, errors.Errorf("%s: unexpected argument type '%s'", name, args[0].instanceOf())
+	}
+	if height < 0 || height > math.MaxInt32 {
+		return rideUnit{}, nil
+	}
+	start, end, ok, err := env.state().NewestGenerationPeriodOf(proto.Height(height))
+	if err != nil {
+		return nil, errors.Wrap(err, name)
+	}
+	if !ok {
+		return rideUnit{}, nil
+	}
+	return tuple2{el1: scalaIntHeight(start), el2: scalaIntHeight(end)}, nil
+}
+
+// isCommittedGenerator reports whether the generator committed to generate blocks in the generation period that
+// contains the height. As in Scala, false is returned for a height that does not fit into Int, and only the current
+// and the next generation periods are answered.
+func isCommittedGenerator(env environment, args ...rideType) (rideType, error) {
+	const name = "isCommittedGenerator"
+	if err := checkArgs(args, 2); err != nil {
+		return nil, errors.Wrap(err, name)
+	}
+	var addr proto.WavesAddress
+	switch arg0 := args[0].(type) {
+	case rideAddress:
+		addr = proto.WavesAddress(arg0)
+	case rideAddressLike:
+		if len(arg0) != proto.WavesAddressSize {
+			// Scala compares the bytes, bytes of another length never match an address of a generator.
+			return rideBoolean(false), nil
+		}
+		copy(addr[:], arg0)
+	default:
+		return nil, errors.Errorf("%s: unexpected argument type '%s'", name, args[0].instanceOf())
+	}
+	height, ok := args[1].(rideInt)
+	if !ok {
+		return nil, errors.Errorf("%s: unexpected argument type '%s'", name, args[1].instanceOf())
+	}
+	if height < 0 || height > math.MaxInt32 {
+		return rideBoolean(false), nil
+	}
+	committed, err := env.state().NewestIsCommittedGenerator(addr, proto.Height(height))
+	if err != nil {
+		return nil, errors.Wrap(err, name)
+	}
+	return rideBoolean(committed), nil
+}
+
+// scalaIntHeight converts a height to the value Scala gets for it in a 32-bit Int: a height above the maximal Int
+// wraps around to a negative value.
+func scalaIntHeight(h proto.Height) rideInt {
+	return rideInt(int32(uint32(h))) //nolint:gosec // Truncation to 32 bits reproduces Scala Int overflow.
 }

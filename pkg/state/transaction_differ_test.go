@@ -1500,18 +1500,30 @@ func withFee[T interface {
 	}
 }
 
+// createCommitToGenerationWithProofs creates a commitment of testGlobal.senderInfo with a proof of possession that is
+// not bound to the sender (the form before the Finality Improvements rules).
 func createCommitToGenerationWithProofs(
 	t testing.TB, start uint32, opts ...txOption[*proto.CommitToGenerationWithProofs],
 ) *proto.CommitToGenerationWithProofs {
+	return createCommitToGenerationWithProofsBy(t, testGlobal.senderInfo, start, nil, opts...)
+}
+
+// createCommitToGenerationWithProofsBy creates a commitment of the given sender to the testGlobal.endorserPK.
+// The proof of possession is bound to the popSender if it is not nil, see bls.BuildPoPMessage.
+// Passing a popSender other than the sender's public key gives a proof copied from another account's commitment.
+func createCommitToGenerationWithProofsBy(
+	t testing.TB, sender *testWavesAddrData, start uint32, popSender *crypto.PublicKey,
+	opts ...txOption[*proto.CommitToGenerationWithProofs],
+) *proto.CommitToGenerationWithProofs {
 	const fee = 10_000_000 // 0.1 WAVES.
-	_, sig, popErr := bls.ProvePoP(testGlobal.endorserSK, testGlobal.endorserPK, start)
+	_, sig, popErr := bls.ProvePoP(testGlobal.endorserSK, testGlobal.endorserPK, start, popSender)
 	require.NoError(t, popErr, "ProvePoP() failed")
-	tx := proto.NewUnsignedCommitToGenerationWithProofs(1, testGlobal.senderInfo.pk, start, testGlobal.endorserPK,
+	tx := proto.NewUnsignedCommitToGenerationWithProofs(1, sender.pk, start, testGlobal.endorserPK,
 		sig, fee, defaultTimestamp)
 	for _, opt := range opts {
 		tx = opt(tx)
 	}
-	err := tx.Sign(proto.MainNetScheme, testGlobal.senderInfo.sk)
+	err := tx.Sign(proto.MainNetScheme, sender.sk)
 	require.NoError(t, err, "tx.Sign() failed")
 	return tx
 }

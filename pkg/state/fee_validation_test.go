@@ -341,3 +341,49 @@ func TestSetScriptTransactionDynamicFee(t *testing.T) {
 	err = checkMinFeeWaves(tx, params)
 	assert.NoError(t, err, "checkMinFeeWaves() failed with valid SetScriptTx fee")
 }
+
+// TestDataFeeInUnits checks how the size of a data transaction is counted with different activated features: each
+// maximal value gives exactly 1 KiB, one more byte costs one more unit. The sizes of the parts are the sizes in bytes
+// besides the value of the entry.
+func TestDataFeeInUnits(t *testing.T) {
+	const (
+		keySize     = 1
+		protoSize   = keySize + 8                             // Tags and lengths of the key, the value and the entry.
+		bodySize    = 1 + 1 + 32 + 2 + (2 + keySize + 3) + 16 // Type, version, key, count, entry, timestamp and fee.
+		binarySize  = 1 + bodySize + 1 + 2 + 2 + 64           // Zero byte, body and one proof.
+		transaction = 1
+		protobuf    = 2
+	)
+	for _, tc := range []struct {
+		name     string
+		features []settings.Feature
+		version  byte
+		overhead int
+	}{
+		{"no features", nil, transaction, binarySize},
+		{"SmartAccounts", []settings.Feature{settings.SmartAccounts}, transaction, bodySize},
+		{"BlockV5, version 1", []settings.Feature{settings.SmartAccounts, settings.BlockV5}, transaction, bodySize},
+		{"BlockV5, protobuf", []settings.Feature{settings.SmartAccounts, settings.BlockV5}, protobuf, protoSize},
+		{"RideV6, version 1", []settings.Feature{settings.SmartAccounts, settings.RideV6}, transaction, keySize},
+		{"RideV6, protobuf", []settings.Feature{settings.SmartAccounts, settings.RideV6}, protobuf, keySize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stor := createStorageObjects(t, true)
+			for _, f := range tc.features {
+				stor.activateFeature(t, int16(f))
+			}
+			params := wavesFeeValidationParams(stor, false)
+			fee := func(valueSize int) uint64 {
+				tx := proto.NewUnsignedDataWithProofs(tc.version, testGlobal.senderInfo.pk, defaultFee, defaultTimestamp)
+				tx.Entries = proto.DataEntries{&proto.BinaryDataEntry{Key: "k", Value: make([]byte, valueSize)}}
+				require.NoError(t, tx.Sign(params.settings.AddressSchemeCharacter, testGlobal.senderInfo.sk))
+				units, err := minFeeInUnits(params, tx)
+				require.NoError(t, err)
+				return units
+			}
+			maxValueSize := proto.KiB - tc.overhead
+			assert.EqualValues(t, 1, fee(maxValueSize))
+			assert.EqualValues(t, 2, fee(maxValueSize+1))
+		})
+	}
+}

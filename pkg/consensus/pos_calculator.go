@@ -66,7 +66,9 @@ type GenerationSignatureProvider interface {
 
 	// VerifyGenerationSignature checks that generation signature is valid for given message and generator's public key.
 	// It returns verification result and error if any.
-	VerifyGenerationSignature(pk crypto.PublicKey, msg, sig []byte) (bool, []byte, error)
+	// If denyWeakKey is true, a weak public key is an error for the providers that verify a proof made with a secret key.
+	// It must be true if Ride V6 is active at the height of the parent of the block.
+	VerifyGenerationSignature(pk crypto.PublicKey, msg, sig []byte, denyWeakKey bool) (bool, []byte, error)
 }
 
 // nxtGenerationSignatureProvider implements the original NXT way to create generation signature using generator's
@@ -96,7 +98,11 @@ func (p *nxtGenerationSignatureProvider) signature(key [crypto.KeySize]byte, msg
 	return d[:], nil
 }
 
-func (p *nxtGenerationSignatureProvider) VerifyGenerationSignature(pk crypto.PublicKey, msg, sig []byte) (bool, []byte, error) {
+// VerifyGenerationSignature compares the generation signature with the expected one. The public key is only hashed,
+// so weak keys are always allowed.
+func (p *nxtGenerationSignatureProvider) VerifyGenerationSignature(
+	pk crypto.PublicKey, msg, sig []byte, _ bool,
+) (bool, []byte, error) {
 	calculated, err := p.GenerationSignature(pk, msg)
 	if err != nil {
 		return false, nil, errors.Wrap(err, "NXT generation signature provider")
@@ -125,7 +131,13 @@ func (p *vrfGenerationSignatureProvider) HitSource(key [crypto.KeySize]byte, msg
 }
 
 // VerifyGenerationSignature checks that provided signature is valid against given generator's public key and message.
-func (p *vrfGenerationSignatureProvider) VerifyGenerationSignature(pk crypto.PublicKey, msg, sig []byte) (bool, []byte, error) {
+func (p *vrfGenerationSignatureProvider) VerifyGenerationSignature(
+	pk crypto.PublicKey, msg, sig []byte, denyWeakKey bool,
+) (bool, []byte, error) {
+	if denyWeakKey && crypto.IsWeakPublicKey(pk) {
+		return false, nil, errors.Errorf("VRF generation signature provider: weak public key '%s' is not allowed",
+			pk.String())
+	}
 	ok, hs, err := crypto.VerifyVRF(pk, msg[:], sig[:])
 	if err != nil {
 		return false, nil, errors.Wrap(err, "VRF generation signature provider")

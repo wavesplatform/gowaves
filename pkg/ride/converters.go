@@ -161,7 +161,7 @@ func blockInfoToObject(info *proto.BlockInfo, v ast.LibraryVersion) (rideType, e
 			height,
 			rideAddress(info.Generator),
 		), nil
-	case ast.LibV7, ast.LibV8, ast.LibV9:
+	case ast.LibV7, ast.LibV8, ast.LibV9, ast.LibV10:
 		rl := make(rideList, len(info.Rewards))
 		for i, r := range info.Rewards {
 			rl[i] = tuple2{el1: rideAddress(r.Address()), el2: rideInt(r.Amount())}
@@ -927,7 +927,7 @@ func invokeScriptWithProofsToObject(ver ast.LibraryVersion, scheme byte, tx *pro
 			rideInt(tx.Version),
 			rideAddress(sender),
 		), nil
-	case ast.LibV4, ast.LibV5, ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9:
+	case ast.LibV4, ast.LibV5, ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9, ast.LibV10:
 		pl := make(rideList, len(tx.Payments))
 		for i, p := range tx.Payments {
 			pl[i] = attachedPaymentToObject(p)
@@ -1093,7 +1093,7 @@ func ethereumTransactionToObject(
 				rideInt(tx.GetVersion()),
 				rideAddress(sender),
 			), nil
-		case ast.LibV4, ast.LibV5, ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9:
+		case ast.LibV4, ast.LibV5, ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9, ast.LibV10:
 			var payments = make(rideList, len(scriptPayments))
 			for i, p := range scriptPayments {
 				payments[i] = attachedPaymentToObject(p)
@@ -1231,7 +1231,7 @@ func invocationToObject(rideVersion ast.LibraryVersion, scheme byte, tx proto.Tr
 			if len(transaction.Payments) > 0 {
 				payment = attachedPaymentToObject(transaction.Payments[0])
 			}
-		case ast.LibV4, ast.LibV5, ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9:
+		case ast.LibV4, ast.LibV5, ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9, ast.LibV10:
 			ps := make(rideList, len(transaction.Payments))
 			for i, p := range transaction.Payments {
 				ps[i] = attachedPaymentToObject(p)
@@ -1276,7 +1276,7 @@ func invocationToObject(rideVersion ast.LibraryVersion, scheme byte, tx proto.Tr
 			rideAddress(sender),
 			rideFee,
 		), nil
-	case ast.LibV5, ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9:
+	case ast.LibV5, ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9, ast.LibV10:
 		return newRideInvocationV5(
 			rideAddress(sender),
 			payments,
@@ -1337,7 +1337,7 @@ func ethereumInvocationToObject(
 			rideAddress(sender),
 			fee,
 		), nil
-	case ast.LibV5, ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9:
+	case ast.LibV5, ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9, ast.LibV10:
 		payments := make(rideList, len(scriptPayments))
 		for i, p := range scriptPayments {
 			payments[i] = attachedPaymentToObject(p)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"sync"
 
 	"github.com/ccoveille/go-safecast/v2"
 	"github.com/fxamacker/cbor/v2"
@@ -74,11 +75,22 @@ func (r *commitmentsRecordForStateHashes) less(other stateComponent) bool {
 	return true
 }
 
+// maxCommittedAddressesPeriods is the number of periods with cached addresses. The Ride function
+// isCommittedGenerator asks only about the current and the next generation periods.
+const maxCommittedAddressesPeriods = 2
+
 // commitments manages the storage and retrieval of generator commitments.
 type commitments struct {
 	hs              *historyStorage
 	calculateHashes bool
 	hasher          *stateHasher
+
+	// addresses caches the addresses of generators committed to a generation period, by the start of the period.
+	// The cache reflects the newest state, so it is invalidated by every change of the commitments: by store, reset
+	// of the uncommitted changes and rollback. Mutex addressesMu also serializes the filling of the cache with the
+	// invalidations, so that an invalidation that follows a change is never overwritten with the previous addresses.
+	addressesMu sync.Mutex
+	addresses   map[uint32]map[proto.WavesAddress]struct{}
 }
 
 func newCommitments(hs *historyStorage, calcHashes bool) *commitments {
@@ -86,6 +98,7 @@ func newCommitments(hs *historyStorage, calcHashes bool) *commitments {
 		hs:              hs,
 		calculateHashes: calcHashes,
 		hasher:          newStateHasher(),
+		addresses:       make(map[uint32]map[proto.WavesAddress]struct{}, maxCommittedAddressesPeriods),
 	}
 }
 
@@ -130,6 +143,7 @@ func (c *commitments) store(
 	if addErr := c.hs.addNewEntry(commitment, keyBytes, newData, blockID); addErr != nil {
 		return fmt.Errorf("failed to add commitment record: %w", addErr)
 	}
+	c.invalidateAddresses(periodStart)
 	return nil
 }
 
@@ -202,6 +216,64 @@ func (c *commitments) newestGenerators(periodStart uint32) ([]crypto.PublicKey, 
 	return gs, nil
 }
 
+// newestIsCommitted reports whether the address belongs to a generator committed to the given period.
+// The addresses are derived once and cached until the commitments of the period change, so that a script calling
+// isCommittedGenerator repeatedly neither reads and decodes the record nor hashes the keys of all generators on every
+// call. See the commitments type for the invalidation of the cache.
+func (c *commitments) newestIsCommitted(
+	periodStart uint32, addr proto.WavesAddress, scheme proto.Scheme,
+) (bool, error) {
+	c.addressesMu.Lock()
+	defer c.addressesMu.Unlock()
+	addresses, ok := c.addresses[periodStart]
+	if !ok {
+		var err error
+		addresses, err = c.newestCommittedAddresses(periodStart, scheme)
+		if err != nil {
+			return false, err
+		}
+		if len(c.addresses) >= maxCommittedAddressesPeriods {
+			clear(c.addresses)
+		}
+		c.addresses[periodStart] = addresses
+	}
+	_, committed := addresses[addr]
+	return committed, nil
+}
+
+// newestCommittedAddresses derives the addresses of generators committed to the given period from the newest state.
+func (c *commitments) newestCommittedAddresses(
+	periodStart uint32, scheme proto.Scheme,
+) (map[proto.WavesAddress]struct{}, error) {
+	cms, err := c.newestCommitments(periodStart)
+	if err != nil {
+		return nil, err
+	}
+	addresses := make(map[proto.WavesAddress]struct{}, len(cms))
+	for _, cm := range cms {
+		addr, aErr := proto.NewAddressFromPublicKey(scheme, cm.GeneratorPK)
+		if aErr != nil {
+			return nil, fmt.Errorf("failed to derive address of committed generator: %w", aErr)
+		}
+		addresses[addr] = struct{}{}
+	}
+	return addresses, nil
+}
+
+// invalidateAddresses drops the cached addresses of generators committed to the given period.
+func (c *commitments) invalidateAddresses(periodStart uint32) {
+	c.addressesMu.Lock()
+	defer c.addressesMu.Unlock()
+	delete(c.addresses, periodStart)
+}
+
+// clearCache drops the cached addresses of committed generators of all periods. It must be called after a rollback.
+func (c *commitments) clearCache() {
+	c.addressesMu.Lock()
+	defer c.addressesMu.Unlock()
+	clear(c.addresses)
+}
+
 // checkCommitments verifies that the generator public key is not already committed for the given period.
 // Commitment considered existing independent of commited BLS PK value.
 // Additionally, function checks that the BLS PK was not used by another commited generator.
@@ -233,6 +305,7 @@ func (c *commitments) prepareHashes() error {
 }
 
 func (c *commitments) reset() {
+	c.clearCache() // The uncommitted commitments are discarded, so the cached addresses may be stale.
 	if !c.calculateHashes {
 		return // No-op if hash calculation is disabled.
 	}

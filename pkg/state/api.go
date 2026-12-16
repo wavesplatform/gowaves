@@ -68,8 +68,15 @@ type StateInfo interface {
 	// Features.
 	VotesNum(featureID int16) (uint64, error)
 	VotesNumAtHeight(featureID int16, height proto.Height) (uint64, error)
+	// VotesForFeatureElection returns the number of votes in the voting window of the height that approves a feature.
+	// It depends on the activation of feature 27 "Proven Inference" at the height.
+	VotesForFeatureElection(height proto.Height) (uint64, error)
 	IsActivated(featureID int16) (bool, error)
 	IsActiveAtHeight(featureID int16, height proto.Height) (bool, error)
+	// IsProvenInferenceActiveAtHeight reports whether feature 27 "Proven Inference" is activated at the height.
+	// It switches on the Finality Improvements rules, Ride V10 with long proofs, Work Boost, and the block reward of
+	// 30 WAVES with its own distribution.
+	IsProvenInferenceActiveAtHeight(height proto.Height) (bool, error)
 	ActivationHeight(featureID int16) (proto.Height, error)
 	IsApproved(featureID int16) (bool, error)
 	IsApprovedAtHeight(featureID int16, height proto.Height) (bool, error)
@@ -142,7 +149,8 @@ type StateInfo interface {
 	// RewardAtHeight returns reward for the block at the given height.
 	// Return zero without error if the feature #14 "BlockReward" is not activated.
 	// It takes into account the reward multiplier introduced with the feature #23 "BoostBlockReward",
-	// which is not applied after the activation of the feature #26 "AdjustedBlockRewardDistribution".
+	// which is not applied after the activation of the feature #26 "AdjustedBlockRewardDistribution" or
+	// the feature #27 "ProvenInference".
 	RewardAtHeight(height proto.Height) (uint64, error)
 
 	RewardVotes(height proto.Height) (proto.RewardVotes, error)
@@ -150,7 +158,8 @@ type StateInfo interface {
 	// TotalWavesAmount returns total amount of Waves in the system at the given height.
 	// It returns the initial Waves amount of 100 000 000 before activation of feature #14 "BlockReward".
 	// It takes into account the reward multiplier introduced with the feature #23 "BoostBlockReward",
-	// which is not applied after the activation of the feature #26 "AdjustedBlockRewardDistribution".
+	// which is not applied after the activation of the feature #26 "AdjustedBlockRewardDistribution" or
+	// the feature #27 "ProvenInference".
 	TotalWavesAmount(height proto.Height) (uint64, error)
 	// BlockRewards calculates block rewards for the block at given height with given generator address.
 	BlockRewards(generator proto.WavesAddress, height proto.Height) (proto.Rewards, error)

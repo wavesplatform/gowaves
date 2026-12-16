@@ -223,7 +223,7 @@ func (c *config) parse() {
 	flag.BoolVar(&c.disableOutgoingConnections, "no-connections", false,
 		"Disable outgoing network connections to known peers."+
 			"This flag DOES NOT disable outgoing connections to peers from the 'peers' option.")
-	flag.StringVar(&c.minerVoteFeatures, "vote", "", "Miner vote features.")
+	flag.StringVar(&c.minerVoteFeatures, "vote", "", "Comma-separated IDs of features the miner votes for.")
 	flag.BoolVar(&c.disableBloomFilter, "disable-bloom", false,
 		"Disable bloom filter. Less memory usage, but decrease performance.")
 	flag.Int64Var(&c.reward, "reward", 0, "Miner reward: for example 600000000.")

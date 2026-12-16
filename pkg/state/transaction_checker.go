@@ -13,6 +13,7 @@ import (
 	"github.com/wavesplatform/gowaves/pkg/util/common"
 
 	"github.com/wavesplatform/gowaves/pkg/crypto"
+	"github.com/wavesplatform/gowaves/pkg/crypto/bls"
 	"github.com/wavesplatform/gowaves/pkg/errs"
 	"github.com/wavesplatform/gowaves/pkg/proto"
 	"github.com/wavesplatform/gowaves/pkg/proto/ethabi"
@@ -80,6 +81,7 @@ type featuresActivationStatusesValidator struct {
 	blockRewardDistributionActivated bool
 	lightNodeActivated               bool
 	deterministicFinalityActivated   bool
+	provenInferenceActivated         bool
 }
 
 func (v featuresActivationStatusesValidator) Validate(libVersion ast.LibraryVersion, hasBlockV2 bool) error {
@@ -114,6 +116,9 @@ func (v featuresActivationStatusesValidator) Validate(libVersion ast.LibraryVers
 	if libVersion == ast.LibV9 && !v.deterministicFinalityActivated {
 		return errors.New("DeterministicFinality feature must be activated for scripts version 9")
 	}
+	if libVersion == ast.LibV10 && !v.provenInferenceActivated {
+		return errors.New("ProvenInference feature must be activated for scripts version 10")
+	}
 	return nil
 }
 
@@ -146,6 +151,10 @@ func newFeaturesActivationStatusesValidator(f featuresState) (featuresActivation
 	if err != nil {
 		return featuresActivationStatusesValidator{}, err
 	}
+	provenInferenceActivated, err := f.newestIsActivated(int16(settings.ProvenInference))
+	if err != nil {
+		return featuresActivationStatusesValidator{}, err
+	}
 	return featuresActivationStatusesValidator{
 		rideForDAppsActivated:            rideForDAppsActivated,
 		blockV5Activated:                 blockV5Activated,
@@ -154,6 +163,7 @@ func newFeaturesActivationStatusesValidator(f featuresState) (featuresActivation
 		blockRewardDistributionActivated: blockRewardDistributionActivated,
 		lightNodeActivated:               lightNodeActivated,
 		deterministicFinalityActivated:   deterministicFinalityActivated,
+		provenInferenceActivated:         provenInferenceActivated,
 	}, nil
 }
 
@@ -191,7 +201,7 @@ func (tc *transactionChecker) checkScriptComplexity(
 		| DApp Callable V1, V2                   | 2000                          | 2000                         |
 		| DApp Callable V3, V4                   | 4000                          | 4000                         |
 		| DApp Callable V5                       | 10000                         | 10000                        |
-		| DApp Callable V6, V7, V8               | 52000                         | 52000                        |
+		| DApp Callable V6, V7, V8, V9, V10      | 52000                         | 52000                        |
 	*/
 	var maxCallableComplexity, maxVerifierComplexity int
 	switch version := libVersion; version {
@@ -204,7 +214,7 @@ func (tc *transactionChecker) checkScriptComplexity(
 	case ast.LibV5:
 		maxCallableComplexity = MaxCallableScriptComplexityV5
 		maxVerifierComplexity = MaxVerifierScriptComplexity
-	case ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9:
+	case ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9, ast.LibV10:
 		maxCallableComplexity = MaxCallableScriptComplexityV6
 		maxVerifierComplexity = MaxVerifierScriptComplexity
 	default:
@@ -317,11 +327,16 @@ func (tc *transactionChecker) checkFee(
 		// Sponsorship is not yet activated.
 		return nil // Do not check fee before sponsorship activation, the only requirement is fee > 0.
 	}
+	rideV10Activated, err := tc.stor.features.newestIsActivated(int16(settings.ProvenInference))
+	if err != nil {
+		return err
+	}
 	params := &feeValidationParams{
-		stor:            tc.stor,
-		settings:        tc.settings,
-		txAssets:        assets,
-		rideV5Activated: info.rideV5Activated,
+		stor:             tc.stor,
+		settings:         tc.settings,
+		txAssets:         assets,
+		rideV5Activated:  info.rideV5Activated,
+		rideV10Activated: rideV10Activated,
 	}
 	if !assets.feeAsset.Present {
 		return checkMinFeeWaves(tx, params)
@@ -951,8 +966,8 @@ func checkOrderWithFeatures(o proto.Order, metamaskActivated, ethOrderSigSizeChe
 			return errors.New("ethereum order is not allowed before metamask feature activation")
 		}
 	}
-	// check ethereum order sig size since the activation of the deterministic finality feature or the
-	// adjusted block reward distribution feature, whichever comes first
+	// check ethereum order sig size since the activation of the deterministic finality feature, the
+	// adjusted block reward distribution feature or the proven inference feature, whichever comes first
 	if isEthOrder && ethOrderSigSizeChecked {
 		if origEthSigBytes := eo.OrigEip712SignatureBytes(); len(origEthSigBytes) != proto.EthereumSignatureLength {
 			return errors.Errorf("invalid original EIP-712 signature length for ethereum order: got %d, want %d",
@@ -1007,6 +1022,7 @@ func (tc *transactionChecker) checkExchange(transaction proto.Transaction, info 
 	if err != nil {
 		return nil, err
 	}
+	// Scala `Blockchain.strictEthSignatureChecks`: Deterministic Finality or Adjusted Block Reward Distribution.
 	ethOrderSigSizeChecked := deterministicFinalityActivated || adjustedRewardDistributionActivated
 	if errO1 := checkOrderWithFeatures(o1, metamaskActivated, ethOrderSigSizeChecked); errO1 != nil {
 		return nil, errors.Wrap(errO1, "order1 features checks failed")
@@ -1684,6 +1700,17 @@ func (tc *transactionChecker) checkInvokeExpressionWithProofs(
 			settings.InvokeExpression,
 		)
 	}
+	tree, err := serialization.Parse(tx.Expression)
+	if err != nil {
+		return txCheckerData{}, errs.Extend(err, "failed to parse invoke expression")
+	}
+	// As in Scala CommonValidation, only expressions of version 10 and above are checked against the features that
+	// activate their library version; older expressions need the InvokeExpression feature alone.
+	if tree.LibVersion >= ast.LibV10 {
+		if _, aErr := tc.scriptActivation(tree.LibVersion, tree.HasBlockV2); aErr != nil {
+			return txCheckerData{}, aErr
+		}
+	}
 	if err := tc.checkFeeAsset(&tx.FeeAsset); err != nil {
 		return txCheckerData{}, err
 	}
@@ -1760,6 +1787,28 @@ func (tc *transactionChecker) checkUpdateAssetInfoWithProofs(
 	return txCheckerData{smartAssets: smartAssets}, nil
 }
 
+// checkCommitmentSignature verifies the commitment signature (BLS proof of possession) of the CommitToGeneration
+// transaction applied in the block at the given height. Since the Finality Improvements rules (feature
+// ProvenInference) the proof is bound to the sender, see bls.BuildPoPMessage.
+// Scala evaluates the rules at the height of the blockchain that already contains the block of the transaction,
+// see `CommitToGenerationTransactionDiff`.
+func (tc *transactionChecker) checkCommitmentSignature(
+	tx *proto.CommitToGenerationWithProofs, blockHeight proto.Height,
+) error {
+	var sender *crypto.PublicKey
+	if tc.stor.features.newestIsProvenInferenceActivatedAtHeight(blockHeight) {
+		sender = &tx.SenderPK
+	}
+	ok, err := bls.VerifyPoP(tx.EndorserPublicKey, tx.GenerationPeriodStart, sender, tx.CommitmentSignature)
+	if err != nil {
+		return fmt.Errorf("invalid endorser public key: %w", err)
+	}
+	if !ok {
+		return errors.New("invalid commitment signature")
+	}
+	return nil
+}
+
 func (tc *transactionChecker) checkCommitToGenerationWithProofs(
 	transaction proto.Transaction, info *checkerInfo,
 ) (txCheckerData, error) {
@@ -1796,6 +1845,9 @@ func (tc *transactionChecker) checkCommitToGenerationWithProofs(
 		return txCheckerData{}, fmt.Errorf("invalid NextGenerationPeriodStart: expected %d, got %d",
 			nextPeriodStart, tx.GenerationPeriodStart)
 	}
+	if csErr := tc.checkCommitmentSignature(tx, blockHeight); csErr != nil {
+		return txCheckerData{}, csErr
+	}
 	// Calculate sender's address.
 	addr, adErr := proto.NewAddressFromPublicKey(tc.settings.AddressSchemeCharacter, tx.SenderPK)
 	if adErr != nil {
@@ -1810,10 +1862,24 @@ func (tc *transactionChecker) checkCommitToGenerationWithProofs(
 		return txCheckerData{}, fmt.Errorf("generator %q has already committed to the next period %d",
 			addr, nextPeriodStart)
 	}
-	// Check that the sender has enough generating balance.
-	gb, err := tc.stor.balances.newestGeneratingBalance(addr.ID(), blockHeight)
+	// Check that the sender has enough generating balance after paying the deposit and the fee.
+	// The deposit and the fee reduce only the current effective balance, not the balances recorded in the blocks
+	// of the generating balance window before the commitment. So the generating balance after the commitment is
+	// the minimum of the generating balance and the current effective balance reduced by the deposit and the fee.
+	// See `generatingBalanceAfterDeposit` in Scala's CommitToGenerationTransactionDiff and `balanceSnapshots` in
+	// Scala's SnapshotBlockchain, which puts the current balance with the new deposit in front of the recorded ones.
+	gb, err := tc.stor.balances.newestGeneratingBalanceWithoutBoost(addr.ID(), blockHeight)
 	if err != nil {
 		return txCheckerData{}, errors.Wrap(err, "failed to get sender's generating balance")
+	}
+	// The challenged address has zero generating balance, so the current balance is taken unchecked.
+	profile, err := tc.stor.balances.newestWavesBalance(addr.ID())
+	if err != nil {
+		return txCheckerData{}, errors.Wrap(err, "failed to get sender's current balance")
+	}
+	eb, err := profile.effectiveBalanceUnchecked()
+	if err != nil {
+		return txCheckerData{}, errors.Wrap(err, "failed to get sender's current effective balance")
 	}
 	mgb := tc.stor.features.minimalGeneratingBalanceAtHeight(blockHeight, info.currentTimestamp)
 	fee, err := safecast.Convert[int64](tx.Fee)
@@ -1828,9 +1894,16 @@ func (tc *transactionChecker) checkCommitToGenerationWithProofs(
 	if err != nil {
 		return txCheckerData{}, fmt.Errorf("failed to convert future spends to uint64: %w", err)
 	}
-	balanceAfter, err := common.SubInt[uint64](gb, futureSpendsUint64)
+	currentBalanceAfter, err := common.SubInt(eb, futureSpendsUint64)
 	if err != nil {
 		return txCheckerData{}, fmt.Errorf("failed to calculate balance after transaction application: %w", err)
+	}
+	// Scala boosts the balance that is already reduced by the deposit and the fee. The balance is read at the height of
+	// the block being applied, so the work is that of the generation period before the period of the next block.
+	balanceAfter, err := tc.stor.balances.boostNewestGeneratingBalance(addr.ID(), blockHeight,
+		min(gb, currentBalanceAfter), nil)
+	if err != nil {
+		return txCheckerData{}, errors.Wrap(err, "failed to boost sender's generating balance")
 	}
 	if balanceAfter < mgb {
 		return txCheckerData{},

@@ -12,12 +12,14 @@ import (
 type finalizer struct {
 	generators *generatorsStorage
 	finality   *finality
+	features   featuresState
 }
 
-func newFinalizer(generators *generatorsStorage, finality *finality) *finalizer {
+func newFinalizer(generators *generatorsStorage, finality *finality, features featuresState) *finalizer {
 	return &finalizer{
 		generators: generators,
 		finality:   finality,
+		features:   features,
 	}
 }
 
@@ -90,6 +92,37 @@ func (f *finalizer) processBlockFinalization(
 	return nil
 }
 
+// checkChallengedBlockFinalization checks the finalization voting of the original block of a challenge against the
+// state. The original block is not a part of the blockchain, so its voting bans nobody and finalizes nothing.
+//
+// As for processBlockFinalization, the basic validation is done earlier by Validator.validateFinalizationVoting.
+func (f *finalizer) checkChallengedBlockFinalization(original *proto.BlockHeader, height proto.Height) error {
+	voting, hasVoting := original.GetFinalizationVoting()
+	if !hasVoting {
+		return nil
+	}
+	if err := f.checkBlockFinalization(voting, height); err != nil {
+		return err
+	}
+	// The stored block generator is the challenger, find the generator of the original block.
+	bg, err := f.generators.findGenerator(height, func(info GeneratorInfo) bool {
+		return info.PublicKey == original.GeneratorPublicKey
+	})
+	if err != nil {
+		return fmt.Errorf("failed to get generator of challenged block: %w", err)
+	}
+	if vErr := f.validateConflictingEndorsements(
+		voting.ConflictEndorsements, voting.FinalizedBlockHeight, bg.Index, height,
+	); vErr != nil {
+		return vErr
+	}
+	pks, _, err := f.collectEndorsers(voting.EndorserIndexes, bg.Index, height)
+	if err != nil {
+		return err
+	}
+	return f.verifyAggregatedEndorsementSignature(voting, original.Parent, pks)
+}
+
 // collectEndorsers validates the generators referenced by the given endorser indexes and returns their BLS public
 // keys along with their total generation balance.
 func (f *finalizer) collectEndorsers(
@@ -148,18 +181,6 @@ func (f *finalizer) verifyAggregatedEndorsementSignature(
 
 // processConflictingEndorsements validates conflicting endorsements of the finalization voting and bans their
 // generators. All endorsements are validated before any generator is banned, so a rejected block leaves no bans.
-//
-// A conflicting endorsement is valid if (as in Scala node's validateConflictingEndorsement):
-//   - its endorser is not banned yet;
-//   - its endorser is not the block generator;
-//   - its finalized height is in [1, votingFinalizedHeight];
-//   - there is a block at its finalized height and the block ID differs from the endorsement's finalized block ID;
-//   - its signature is valid.
-//
-// Endorser index bounds and duplicates are checked by generators storage and FinalizationVoting.Validate.
-//
-// TODO: Add the balance rule of conflicting endorsements once the FinalityImprovements feature is supported.
-// Scala node 1.7.x gates it by FinalityImprovements, on 1.6.x it always holds for conflicts listed in the voting.
 func (f *finalizer) processConflictingEndorsements(
 	conflictingEndorsements []proto.BlockEndorsement,
 	votingFinalizedHeight proto.Height,
@@ -167,17 +188,42 @@ func (f *finalizer) processConflictingEndorsements(
 	blockHeight proto.Height,
 	blockID proto.BlockID,
 ) error {
-	for _, ce := range conflictingEndorsements {
-		vErr := f.validateConflictingEndorsement(ce, votingFinalizedHeight, blockGeneratorIndex, blockHeight)
-		if vErr != nil {
-			return vErr
-		}
+	if vErr := f.validateConflictingEndorsements(
+		conflictingEndorsements, votingFinalizedHeight, blockGeneratorIndex, blockHeight,
+	); vErr != nil {
+		return vErr
 	}
 	for _, ce := range conflictingEndorsements {
 		// Ban generator of conflicting endorsement.
 		if bErr := f.generators.banGenerator(ce.EndorserIndex, blockHeight, blockID); bErr != nil {
 			return fmt.Errorf("failed to ban generator of conflicting endorsement with index %d: %w",
 				ce.EndorserIndex, bErr)
+		}
+	}
+	return nil
+}
+
+// validateConflictingEndorsements validates all conflicting endorsements of the finalization voting.
+//
+// A conflicting endorsement is valid if (as in Scala node's validateConflictingEndorsement):
+//   - its endorser is not banned yet;
+//   - its endorser has enough generating balance, since the Finality Improvements rules (feature 27);
+//   - its endorser is not the block generator;
+//   - its finalized height is in [1, votingFinalizedHeight];
+//   - there is a block at its finalized height and the block ID differs from the endorsement's finalized block ID;
+//   - its signature is valid.
+//
+// Endorser index bounds and duplicates are checked by generators storage and FinalizationVoting.Validate.
+func (f *finalizer) validateConflictingEndorsements(
+	conflictingEndorsements []proto.BlockEndorsement,
+	votingFinalizedHeight proto.Height,
+	blockGeneratorIndex uint32,
+	blockHeight proto.Height,
+) error {
+	for _, ce := range conflictingEndorsements {
+		vErr := f.validateConflictingEndorsement(ce, votingFinalizedHeight, blockGeneratorIndex, blockHeight)
+		if vErr != nil {
+			return vErr
 		}
 	}
 	return nil
@@ -197,6 +243,19 @@ func (f *finalizer) validateConflictingEndorsement(
 	}
 	if gi.Ban {
 		return fmt.Errorf("conflicting endorsement with index %d is made by already banned generator",
+			ce.EndorserIndex)
+	}
+	// Balance rule of the Finality Improvements rules. The balance of a generator below the minimal generating
+	// balance is stored as zero (banned generators also have zero balance, but they are rejected above).
+	//
+	// Scala node exempts from this rule the conflicts already accepted by the liquid block (acceptedConflicts):
+	// after a microblock, its NG generator set has dropped the generators of those conflicts, and the next
+	// microblock repeats them in the combined voting. Gowaves needs no exemption: it applies a microblock by rolling
+	// back the liquid block, which drops the bans it made, and applying the extended block with the combined voting,
+	// so the repeated conflicts are validated against the original balances of their generators.
+	// Before the rules Scala exempts every conflict listed in the voting, so there is no balance rule at all.
+	if gi.Balance == 0 && f.features.newestIsProvenInferenceActivatedAtHeight(blockHeight) {
+		return fmt.Errorf("conflicting endorsement with index %d is made by generator with insufficient balance",
 			ce.EndorserIndex)
 	}
 	if ce.EndorserIndex == blockGeneratorIndex {

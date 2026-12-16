@@ -3,18 +3,28 @@ package internal
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/wavesplatform/gowaves/pkg/ride/ast"
 	"github.com/wavesplatform/gowaves/pkg/ride/compiler/stdlib"
 )
 
+// removeVersionFromString strips the trailing "V<version>" suffix added by fillRideObjectStructNames.
+// Only a suffix that denotes a known library version is removed, so "FooV10" becomes "Foo", not "Foo0".
 func removeVersionFromString(name string) string {
-	for v := ast.LibV1; v <= ast.CurrentMaxLibraryVersion(); v++ {
-		vs := fmt.Sprintf("V%d", v)
-		name = strings.ReplaceAll(name, vs, "")
+	i := strings.LastIndexByte(name, 'V')
+	if i <= 0 || i == len(name)-1 {
+		return name
 	}
-	return name
+	v, err := strconv.ParseUint(name[i+1:], 10, 8)
+	if err != nil {
+		return name
+	}
+	if _, vErr := ast.NewLibraryVersion(byte(v)); vErr != nil {
+		return name
+	}
+	return name[:i]
 }
 
 func getType(t stdlib.Type) string {

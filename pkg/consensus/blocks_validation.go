@@ -3,10 +3,12 @@ package consensus
 import (
 	stderrs "errors"
 	"fmt"
+	"slices"
 
 	"github.com/mr-tron/base58"
 	"github.com/pkg/errors"
 
+	"github.com/wavesplatform/gowaves/pkg/crypto"
 	"github.com/wavesplatform/gowaves/pkg/errs"
 	"github.com/wavesplatform/gowaves/pkg/proto"
 	"github.com/wavesplatform/gowaves/pkg/settings"
@@ -16,6 +18,13 @@ import (
 // Maximum forward offset (to the future) for block timestamps.
 // In milliseconds.
 const maxTimeDrift = 100
+
+// Limits of the block header fields, see Scala `Block` and `Validators.validateBlock`.
+const (
+	maxFeaturesInBlock           = 64
+	generationSignatureLength    = crypto.DigestSize // NXT generation signature of legacy blocks.
+	generationVRFSignatureLength = crypto.ProofSize  // VRF proof of protobuf blocks.
+)
 
 // Invalid blocks that are already in blockchain.
 var mainNetInvalidBlocks = map[string]uint64{
@@ -35,6 +44,7 @@ type stateInfoProvider interface {
 	NewestHitSourceAtHeight(height uint64) ([]byte, error)
 	NewestMinerGeneratingBalance(header *proto.BlockHeader, height proto.Height) (uint64, error)
 	NewestIsActiveAtHeight(featureID int16, height proto.Height) (bool, error)
+	NewestIsProvenInferenceActiveAtHeight(height proto.Height) (bool, error)
 	NewestActivationHeight(featureID int16) (uint64, error)
 	NewestAccountHasScript(addr proto.WavesAddress) (bool, error)
 	NewestMinimalGeneratingBalanceAtHeight(height proto.Height, timestamp uint64) uint64
@@ -143,11 +153,24 @@ func (cv *Validator) ValidateHeaderBeforeBlockApplying(
 	if err := cv.validateMinerAccount(newestHeader, blockHeight); err != nil {
 		return errors.Wrap(err, "miner account validation failed")
 	}
+	if orig, challenged := newestHeader.OriginalHeader(); challenged {
+		if err := cv.validateMinerAccount(orig, blockHeight); err != nil {
+			return errors.Wrap(err, "miner account validation of challenged block failed")
+		}
+	}
+	if err := cv.validateHeaderFields(newestHeader, blockHeight); err != nil {
+		return errors.Wrap(err, "block header validation failed")
+	}
 	if err := cv.validateLightNodeBlockFields(newestHeader, blockHeight); err != nil {
 		return errors.Wrap(err, "light node block fields validation failed")
 	}
 	if err := cv.validateFinalizationVoting(newestHeader, blockHeight); err != nil {
 		return errors.Wrap(err, "finalization voting validation failed")
+	}
+	if orig, challenged := newestHeader.OriginalHeader(); challenged {
+		if err := cv.validateFinalizationVoting(orig, blockHeight); err != nil {
+			return errors.Wrap(err, "finalization voting validation of challenged block failed")
+		}
 	}
 	return nil
 }
@@ -170,18 +193,35 @@ func (cv *Validator) ValidateHeadersBatch(headers []proto.BlockHeader, startHeig
 				return errors.Wrap(err, "failed to retrieve block's great grandparent")
 			}
 		}
-		if err := cv.validateGeneratorSignatureAndBlockDelay(height, header); err != nil {
-			return errors.Wrapf(err, "generator signature validation failed for block '%s'", header.ID.String())
+		if vErr := cv.validateHeader(height, header, parent, greatGrandParent); vErr != nil {
+			return vErr
 		}
-		if err := cv.validateBlockTimestamp(header); err != nil {
-			return errors.Wrapf(err, "timestamp validation failed for block '%s'", header.ID.String())
+		// The Scala node applies the same rules to the original block of a challenge (`processBlockWithChallenge`).
+		if orig, challenged := header.OriginalHeader(); challenged {
+			if idErr := orig.GenerateBlockID(cv.settings.AddressSchemeCharacter); idErr != nil {
+				return errors.Wrapf(idErr, "failed to generate ID of block challenged by block '%s'", header.ID.String())
+			}
+			if vErr := cv.validateHeader(height, orig, parent, greatGrandParent); vErr != nil {
+				return errors.Wrapf(vErr, "invalid challenged block of block '%s'", header.ID.String())
+			}
 		}
-		if err := cv.validateBaseTarget(height, header, parent, greatGrandParent); err != nil {
-			return errors.Wrapf(err, "base target validation failed at height %d for block '%s'", height, header.ID.String())
-		}
-		if err := cv.validateBlockVersion(header, height); err != nil {
-			return errors.Wrapf(err, "version validation failed for block '%s'", header.ID.String())
-		}
+	}
+	return nil
+}
+
+// validateHeader checks that the block was mined fairly. The height is the height of its parent.
+func (cv *Validator) validateHeader(height uint64, header, parent, greatGrandParent *proto.BlockHeader) error {
+	if err := cv.validateGeneratorSignatureAndBlockDelay(height, header); err != nil {
+		return errors.Wrapf(err, "generator signature validation failed for block '%s'", header.ID.String())
+	}
+	if err := cv.validateBlockTimestamp(header); err != nil {
+		return errors.Wrapf(err, "timestamp validation failed for block '%s'", header.ID.String())
+	}
+	if err := cv.validateBaseTarget(height, header, parent, greatGrandParent); err != nil {
+		return errors.Wrapf(err, "base target validation failed at height %d for block '%s'", height, header.ID.String())
+	}
+	if err := cv.validateBlockVersion(header, height); err != nil {
+		return errors.Wrapf(err, "version validation failed for block '%s'", header.ID.String())
 	}
 	return nil
 }
@@ -359,12 +399,17 @@ func (cv *Validator) generateAndCheckNextHitSource(height uint64, header *proto.
 	if err != nil {
 		return nil, nil, nil, false, errors.Wrap(err, "failed to generate hit source")
 	}
+	// Unlike BlockV5, the activation is checked at the height of the parent, as in Scala `PoSSelector`.
+	denyWeakKey, err := cv.rideV6Activated(height)
+	if err != nil {
+		return nil, nil, nil, false, errors.Wrap(err, "failed to generate hit source")
+	}
 	if vrf {
 		refGenSig, err := cv.state.NewestHitSourceAtHeight(pos.HeightForHit(height))
 		if err != nil {
 			return nil, nil, nil, false, errors.Wrap(err, "failed to generate hit source")
 		}
-		ok, hs, err := gsp.VerifyGenerationSignature(header.GeneratorPublicKey, refGenSig, header.GenSignature)
+		ok, hs, err := gsp.VerifyGenerationSignature(header.GeneratorPublicKey, refGenSig, header.GenSignature, denyWeakKey)
 		if err != nil {
 			return nil, nil, nil, false, errors.Wrap(err, "failed to validate hit source")
 		}
@@ -378,7 +423,7 @@ func (cv *Validator) generateAndCheckNextHitSource(height uint64, header *proto.
 	if err != nil {
 		return nil, nil, nil, false, errors.Wrap(err, "failed to generate hit source")
 	}
-	ok, hs, err := gsp.VerifyGenerationSignature(header.GeneratorPublicKey, refGenSig, header.GenSignature)
+	ok, hs, err := gsp.VerifyGenerationSignature(header.GeneratorPublicKey, refGenSig, header.GenSignature, denyWeakKey)
 	if err != nil {
 		return nil, nil, nil, false, errors.Wrap(err, "failed to validate hit source")
 	}
@@ -463,6 +508,9 @@ func (cv *Validator) validateFinalizationVoting(header *proto.BlockHeader, heigh
 		return fmt.Errorf("block '%s' at height %d has non-empty finalization voting but Deterministic Finality "+
 			"feature is not activated", header.BlockID().String(), height)
 	}
+	if hasVoting && voting.IsEmpty() { // Scala node rejects a voting without any fields, it differs from no voting.
+		return fmt.Errorf("block '%s' at height %d has empty finalization voting", header.BlockID().String(), height)
+	}
 	if len(voting.ConflictEndorsements) > cv.settings.MaxEndorsements {
 		return fmt.Errorf("block '%s' at height %d has more than %d conflicting endorsements",
 			header.BlockID().String(), height, cv.settings.MaxEndorsements)
@@ -472,4 +520,69 @@ func (cv *Validator) validateFinalizationVoting(header *proto.BlockHeader, heigh
 			header.BlockID().String(), height, cv.settings.MaxEndorsements)
 	}
 	return voting.Validate()
+}
+
+// validateHeaderFields applies the checks of Scala `Validators.validateBlock` to the block header if the
+// Finality Improvements rules are on at the block height. Before that, protobuf blocks were accepted without them.
+// A challenging block is checked twice, as Scala does: by itself and as the original block restored from its
+// challenged header.
+// The checks are applied on block appending only, blocks read back from the storage are not revalidated,
+// so a block accepted before the activation still loads, rolls back and is served to peers.
+func (cv *Validator) validateHeaderFields(header *proto.BlockHeader, blockHeight proto.Height) error {
+	activated, err := cv.state.NewestIsProvenInferenceActiveAtHeight(blockHeight)
+	if err != nil {
+		return fmt.Errorf("failed to check Finality Improvements rules at height %d: %w", blockHeight, err)
+	}
+	if !activated {
+		return nil
+	}
+	if vErr := validateBlockHeaderFields(header); vErr != nil {
+		return vErr
+	}
+	if orig, challenged := header.OriginalHeader(); challenged {
+		if vErr := validateBlockHeaderFields(orig); vErr != nil {
+			return fmt.Errorf("invalid challenged block header: %w", vErr)
+		}
+	}
+	return nil
+}
+
+// validateBlockHeaderFields is the counterpart of Scala `Validators.validateBlock`.
+// Some of its checks are guaranteed by the fixed-size Go types of the header fields:
+//   - reference length: proto.BlockID holds either a signature (64 bytes) or a digest (32 bytes),
+//     the only lengths Scala accepts;
+//   - generator public key length: crypto.PublicKey is always 32 bytes;
+//   - state hash length: crypto.Digest is always 32 bytes.
+func validateBlockHeaderFields(header *proto.BlockHeader) error {
+	genSigLength := generationSignatureLength
+	if header.Version >= proto.ProtobufBlockVersion {
+		genSigLength = generationVRFSignatureLength
+	}
+	if l := len(header.GenSignature); l != genSigLength {
+		return fmt.Errorf("incorrect generation signature length %d, expected %d", l, genSigLength)
+	}
+	if header.Version <= proto.PlainBlockVersion && len(header.Features) > 0 {
+		return fmt.Errorf("block version %d could not contain feature votes", header.Version)
+	}
+	if hasDuplicates(header.Features) {
+		return errors.New("duplicates in feature votes")
+	}
+	if header.Version >= proto.ProtobufBlockVersion && !slices.IsSorted(header.Features) {
+		return errors.New("unsorted feature votes")
+	}
+	if len(header.Features) > maxFeaturesInBlock {
+		return fmt.Errorf("block could not contain more than %d feature votes", maxFeaturesInBlock)
+	}
+	return nil
+}
+
+func hasDuplicates(features []int16) bool {
+	seen := make(map[int16]struct{}, len(features))
+	for _, f := range features {
+		if _, ok := seen[f]; ok {
+			return true
+		}
+		seen[f] = struct{}{}
+	}
+	return false
 }

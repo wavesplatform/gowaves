@@ -456,6 +456,9 @@ func Sign(secretKey SecretKey, data []byte) (Signature, error) {
 	return sig, nil
 }
 
+// Verify checks the signature of the data. It does not reject weak public keys, for which a signature can be
+// made without a secret key, because the Ride function sigVerify must accept them as the Scala node does.
+// Callers that have to reject such keys must check them with IsWeakPublicKey.
 func Verify(publicKey PublicKey, sig Signature, data []byte) bool {
 	pk := publicKeyFromMontgomery(publicKey, sig[63])
 	sig[63] &= 0x7f

@@ -2,6 +2,7 @@ package state //nolint:testpackage // White-box tests of the unexported finalize
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -44,7 +45,7 @@ func TestFinalizerCheckBlockFinalizationHeight(t *testing.T) {
 	require.NoError(t, err)
 	to.flush(t)
 
-	f := newFinalizer(to.entities.generators, to.entities.finality)
+	f := newFinalizer(to.entities.generators, to.entities.finality, to.entities.features)
 
 	for i, test := range []struct {
 		blockHeight     proto.Height
@@ -87,6 +88,8 @@ type conflictsFixture struct {
 	f      *finalizer
 	ids    []proto.BlockID // ids[h-1] is the ID of the block at height h.
 	sks    []bls.SecretKey
+	gens   []generator
+	start  uint32 // Generation period start.
 	header *proto.BlockHeader
 }
 
@@ -94,9 +97,20 @@ type conflictsFixture struct {
 // at height conflictsTestBlockHeight and the finalizer on top of it. The last block of the chain plays the role of
 // the block being applied.
 func newConflictsFixture(t *testing.T, chainLength int, balances []uint64) *conflictsFixture {
+	return newConflictsFixtureWithFeatures(t, chainLength, balances, 0)
+}
+
+// newConflictsFixtureWithFeatures is newConflictsFixture with the given features activated at the given height.
+func newConflictsFixtureWithFeatures(
+	t *testing.T, chainLength int, balances []uint64, activationHeight uint64, fs ...settings.Feature,
+) *conflictsFixture {
 	require.GreaterOrEqual(t, chainLength, 2)
 	to := createStorageObjects(t, true)
 	to.activateFeature(t, int16(settings.DeterministicFinality)) // Adds blockID0 at height 1, activated at height 1.
+	for _, f := range fs {
+		r := &activatedFeaturesRecord{activationHeight: activationHeight}
+		require.NoError(t, to.entities.features.activateFeature(int16(f), r, blockID0))
+	}
 	ids := append([]proto.BlockID{blockID0}, genRandBlockIDs(t, chainLength-1)...)
 	for _, id := range ids[1:] {
 		to.addBlock(t, id)
@@ -117,30 +131,50 @@ func newConflictsFixture(t *testing.T, chainLength int, balances []uint64) *conf
 		require.NoError(t, kErr)
 		addr, aErr := proto.NewAddressFromPublicKey(to.settings.AddressSchemeCharacter, wpk)
 		require.NoError(t, aErr)
-		sErr := to.entities.commitments.store(periodStart, wpk, pk, generateRandomDigest(t), blockID)
+		// Commitments are made in earlier blocks, so they survive a rollback of the block being applied.
+		sErr := to.entities.commitments.store(periodStart, wpk, pk, generateRandomDigest(t), ids[len(ids)-2])
 		require.NoError(t, sErr)
 		sks[i] = sk
 		gens[i] = generator{Balance: balance, AddressID: addr.ID()}
 	}
-	rec := generatorsRecord{
-		Generators:          gens,
-		BlockGeneratorIndex: conflictsTestGeneratorIndex,
-		PeriodStart:         periodStart,
-	}
-	require.NoError(t, to.entities.generators.saveGeneratorsRecord(rec, conflictsTestBlockHeight, blockID))
-	to.flush(t)
-
-	return &conflictsFixture{
-		to:  to,
-		f:   newFinalizer(to.entities.generators, to.entities.finality),
-		ids: ids,
-		sks: sks,
+	fx := &conflictsFixture{
+		to:    to,
+		f:     newFinalizer(to.entities.generators, to.entities.finality, to.entities.features),
+		ids:   ids,
+		sks:   sks,
+		gens:  gens,
+		start: periodStart,
 		header: &proto.BlockHeader{
 			Version: proto.ProtobufBlockVersion,
 			ID:      blockID,
 			Parent:  ids[len(ids)-2],
 		},
 	}
+	fx.saveGenerators(t)
+	return fx
+}
+
+// saveGenerators stores the generators set of the block being applied, as the appender does when it starts a block.
+func (fx *conflictsFixture) saveGenerators(t *testing.T) {
+	rec := generatorsRecord{
+		Generators:          slices.Clone(fx.gens),
+		BlockGeneratorIndex: conflictsTestGeneratorIndex,
+		PeriodStart:         fx.start,
+	}
+	require.NoError(t, fx.to.entities.generators.saveGeneratorsRecord(rec, conflictsTestBlockHeight, fx.header.ID))
+	fx.to.flush(t)
+}
+
+// replaceLiquidBlock rolls back the block being applied and replaces it with a block with a new ID, as NG state does
+// with the liquid block when it applies a microblock. The generators set of the new block is rebuilt from scratch.
+func (fx *conflictsFixture) replaceLiquidBlock(t *testing.T) {
+	fx.to.rollbackBlock(t, fx.header.ID)
+	id := genRandBlockID(t)
+	fx.to.addBlock(t, id)
+	fx.to.flush(t)
+	fx.ids[len(fx.ids)-1] = id
+	fx.header.ID = id
+	fx.saveGenerators(t)
 }
 
 // canonicalID returns the ID of the block at the given height.
@@ -412,4 +446,99 @@ func TestFinalizerSoloFinalizationWithHonestEndorsements(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, conflictsTestBlockHeight-1, rec.PendingBlockHeight)
 	})
+}
+
+// TestFinalizerConflictingEndorsementBalanceRule checks that since Finality Improvements rules (feature 27)
+// a conflicting endorsement from a generator with insufficient generating balance is rejected, as in Scala node's
+// validateConflictingEndorsement. Before the rules such an endorsement is accepted and its generator is banned.
+func TestFinalizerConflictingEndorsementBalanceRule(t *testing.T) {
+	const (
+		balance     = 1_000_0000_0000
+		poorIndex   = uint32(1)
+		validHeight = uint32(5)
+	)
+	// The generator at poorIndex has a generating balance below the minimum, stored as zero.
+	balances := []uint64{balance, 0, balance, balance}
+	for _, test := range []struct {
+		name             string
+		features         []settings.Feature
+		activationHeight uint64
+		rejected         bool
+	}{
+		{name: "no features", rejected: false},
+		{
+			name:     "ProvenInference alone",
+			features: []settings.Feature{settings.ProvenInference}, activationHeight: 1, rejected: true,
+		},
+		{
+			name:     "DeterministicFinality alone",
+			features: []settings.Feature{settings.DeterministicFinality}, activationHeight: 1, rejected: false,
+		},
+		{
+			name:     "unrelated feature",
+			features: []settings.Feature{settings.BoostBlockReward}, activationHeight: 1, rejected: false,
+		},
+		{
+			name:     "ProvenInference activated at block height",
+			features: []settings.Feature{settings.ProvenInference}, activationHeight: conflictsTestBlockHeight,
+			rejected: true,
+		},
+		{
+			name:     "ProvenInference activated after block height",
+			features: []settings.Feature{settings.ProvenInference}, activationHeight: conflictsTestBlockHeight + 1,
+			rejected: false,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fx := newConflictsFixtureWithFeatures(t, int(conflictsTestBlockHeight), balances,
+				test.activationHeight, test.features...)
+			voting := proto.FinalizationVoting{
+				FinalizedBlockHeight: conflictsTestFinalizedHeight,
+				ConflictEndorsements: []proto.BlockEndorsement{
+					fx.conflict(t, 2, validHeight, genRandBlockID(t)),
+					fx.conflict(t, poorIndex, validHeight, genRandBlockID(t)),
+				},
+			}
+			err := fx.f.processBlockFinalization(voting, fx.header, conflictsTestBlockHeight)
+			if test.rejected {
+				assert.ErrorContains(t, err,
+					"conflicting endorsement with index 1 is made by generator with insufficient balance")
+				assert.Empty(t, fx.bans(t), "no generator must be banned by a rejected block")
+				return
+			}
+			require.NoError(t, err)
+			expected := map[uint32]uint64{2: conflictsTestBlockHeight, poorIndex: conflictsTestBlockHeight}
+			assert.Equal(t, expected, fx.bans(t))
+		})
+	}
+}
+
+// TestFinalizerConflictAcceptedInPreviousMicroblock checks that a conflict accepted by the first microblock of a
+// liquid block does not make the next microblock fail with the Finality Improvements rules on. NG state applies
+// a microblock by rolling back the liquid block, which drops the bans it made, and applying the extended block with
+// the combined voting, so the conflict is validated again against the generator's original balance.
+func TestFinalizerConflictAcceptedInPreviousMicroblock(t *testing.T) {
+	const (
+		balance     = 1_000_0000_0000
+		validHeight = uint32(5)
+	)
+	fx := newConflictsFixtureWithFeatures(t, int(conflictsTestBlockHeight),
+		equalBalances(conflictsTestGenerators, balance), 1, settings.ProvenInference)
+	first := fx.conflict(t, 1, validHeight, genRandBlockID(t))
+	voting := proto.FinalizationVoting{
+		FinalizedBlockHeight: conflictsTestFinalizedHeight,
+		ConflictEndorsements: []proto.BlockEndorsement{first},
+	}
+	require.NoError(t, fx.f.processBlockFinalization(voting, fx.header, conflictsTestBlockHeight))
+	assert.Equal(t, map[uint32]uint64{1: conflictsTestBlockHeight}, fx.bans(t))
+
+	// The next microblock arrives: the liquid block is replaced with the extended one.
+	fx.replaceLiquidBlock(t)
+	assert.Empty(t, fx.bans(t), "rollback of the liquid block must drop its bans")
+	voting.ConflictEndorsements = []proto.BlockEndorsement{
+		first, fx.conflict(t, 2, validHeight, genRandBlockID(t)),
+	}
+	require.NoError(t, fx.f.processBlockFinalization(voting, fx.header, conflictsTestBlockHeight))
+	expected := map[uint32]uint64{1: conflictsTestBlockHeight, 2: conflictsTestBlockHeight}
+	assert.Equal(t, expected, fx.bans(t))
 }

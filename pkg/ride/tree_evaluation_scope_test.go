@@ -232,6 +232,8 @@ func evaluationScopeTestFunctionsMap(t *testing.T, v ast.LibraryVersion) map[str
 		return _functions_map_V8
 	case ast.LibV9:
 		return _functions_map_V9
+	case ast.LibV10:
+		return _functions_map_V10
 	default:
 		require.FailNow(t, "no functions map for library version", "%d", v)
 		return nil

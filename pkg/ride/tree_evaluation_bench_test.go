@@ -93,6 +93,12 @@ func (s *evaluatorBenchState) WavesBalanceProfile(proto.AddressID) (*types.Waves
 	return &types.WavesBalanceProfile{Balance: 100_000_000_000, Generating: 100_000_000_000}, nil
 }
 
+func (s *evaluatorBenchState) BoostNewestGeneratingBalance(
+	_ proto.AddressID, balance uint64, _ types.ChangedDataEntryGetter,
+) (uint64, error) {
+	return balance, nil
+}
+
 func (s *evaluatorBenchState) NewestAssetBalanceByAddressID(proto.AddressID, crypto.Digest) (uint64, error) {
 	return 100_000_000_000, nil
 }
