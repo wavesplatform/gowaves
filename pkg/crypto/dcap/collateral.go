@@ -37,6 +37,15 @@ func ParseCollateralMetadata(kind int64, body []byte) (CollateralMetadata, error
 	return collateralMetadata(kind, v)
 }
 
+// decodeFMSPC decodes an FMSPC, exactly 12 hexadecimal digits of either case.
+func decodeFMSPC(s string) ([]byte, bool) {
+	if len(s) != fmspcHexLength {
+		return nil, false
+	}
+	b, err := hex.DecodeString(s)
+	return b, err == nil
+}
+
 // collateralMetadata is Scala DcapCollateralMetadata.parse(kind, json) for an already parsed document.
 func collateralMetadata(kind int64, v *jsonValue) (CollateralMetadata, error) {
 	if !v.isObject() {
@@ -57,11 +66,7 @@ func collateralMetadata(kind int64, v *jsonValue) (CollateralMetadata, error) {
 		if tErr != nil {
 			return CollateralMetadata{}, tErr
 		}
-		if len(s) != fmspcHexLength {
-			return CollateralMetadata{}, errors.New("invalid DCAP FMSPC")
-		}
-		fmspc, err = hex.DecodeString(s)
-		if err != nil {
+		if fmspc, ok = decodeFMSPC(s); !ok {
 			return CollateralMetadata{}, errors.New("invalid DCAP FMSPC")
 		}
 	case kind == CollateralTDQEIdentity && id == collateralTDQEIdentityID && version == tdQEIdentityVersion:

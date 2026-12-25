@@ -1369,7 +1369,7 @@ func NewEnvironment(
 	return &EvaluationEnvironment{
 		sch:                                scheme,
 		st:                                 state,
-		h:                                  rideInt(height),
+		h:                                  rideInt(height),    // #nosec G115: height fits in int64.
 		check:                              bytesSizeCheckV1V2, // By default almost unlimited
 		takeStr:                            takeRideStringNotInitialized,
 		validatePaymentsAfter:              internalPaymentsValidationHeight,

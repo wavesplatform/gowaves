@@ -3,7 +3,7 @@ package crypto
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"math/rand/v2"
+	"math/rand/v2" // nosemgrep: go.lang.security.audit.crypto.math_random.math-random-used
 	"strings"
 	"testing"
 	"unicode"

@@ -37,6 +37,15 @@ func (n *policyNode) addExpected(policy string) {
 // of a level is bounded by the sizes of the extensions.
 type policyLevel map[string]*policyNode
 
+// expectedPolicies returns the union of the expected policy sets of the level's nodes.
+func (l policyLevel) expectedPolicies() map[string]struct{} {
+	expected := make(map[string]struct{})
+	for _, node := range l {
+		maps.Copy(expected, node.expected)
+	}
+	return expected
+}
+
 // javaPolicyChecker is a port of Java's PolicyChecker with the default PKIXParameters: the initial policy set
 // is anyPolicy, nothing is inhibited and policy qualifiers in critical policies are rejected. With anyPolicy as
 // the initial set, the tree matters only by whether it is empty.
@@ -135,10 +144,7 @@ func (c *javaPolicyChecker) processPolicies(ext javaPathExtensions, selfIssued, 
 func (c *javaPolicyChecker) processCertificatePolicies(
 	policies *javaCertificatePolicies, selfIssued, final bool,
 ) (policyLevel, error) {
-	expected := make(map[string]struct{})
-	for _, parent := range c.level {
-		maps.Copy(expected, parent.expected)
-	}
+	expected := c.level.expectedPolicies()
 	_, anyExpected := expected[anyPolicyOID]
 	next := make(policyLevel)
 	foundAnyPolicy := false

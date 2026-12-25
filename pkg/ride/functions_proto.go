@@ -1709,7 +1709,7 @@ func rebuildMerkleRoot(_ environment, args ...rideType) (rideType, error) {
 		return nil, errors.Errorf("rebuildMerkleRoot: index %d is out of int32 range", index)
 	}
 	// With the truncated division, the path of the negative index -x is the same as the path of x.
-	idx := uint64(index)
+	idx := uint64(index) // #nosec G115: a negative index is replaced below.
 	if index < 0 {
 		idx = uint64(-index)
 	}
@@ -2096,5 +2096,5 @@ func isCommittedGenerator(env environment, args ...rideType) (rideType, error) {
 // scalaIntHeight converts a height to the value Scala gets for it in a 32-bit Int: a height above the maximal Int
 // wraps around to a negative value.
 func scalaIntHeight(h proto.Height) rideInt {
-	return rideInt(int32(uint32(h))) //nolint:gosec // Truncation to 32 bits reproduces Scala Int overflow.
+	return rideInt(int32(uint32(h))) // #nosec G115: Truncation to 32 bits reproduces Scala Int overflow.
 }

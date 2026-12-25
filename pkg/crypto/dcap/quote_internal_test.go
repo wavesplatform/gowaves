@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"math"
+	"path"
 	"slices"
 	"strings"
 	"testing"
@@ -280,7 +281,7 @@ func TestParseQuoteFixtures(t *testing.T) {
 		{[]string{"hearth", "max-collateral", "synthetic.quote"}, false},
 		{[]string{"hearth", "devnet", "quote.bin"}, false},
 	} {
-		t.Run(strings.Join(tc.path, "/"), func(t *testing.T) {
+		t.Run(path.Join(tc.path...), func(t *testing.T) {
 			var data []byte
 			if strings.HasSuffix(tc.path[len(tc.path)-1], ".hex") {
 				data = hexFixture(t, tc.path...)

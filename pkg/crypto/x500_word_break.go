@@ -74,14 +74,14 @@ func (r *javaBreakDataReader) take(n int) []byte {
 func (r *javaBreakDataReader) uint16() uint16 { return binary.BigEndian.Uint16(r.take(2)) }
 func (r *javaBreakDataReader) int32() int32 {
 	const int32Size = 4
-	return int32(binary.BigEndian.Uint32(r.take(int32Size))) //nolint:gosec // Java int.
+	return int32(binary.BigEndian.Uint32(r.take(int32Size))) // #nosec G115: Java int.
 }
 func (r *javaBreakDataReader) length() int { return int(r.int32()) }
 
 func (r *javaBreakDataReader) int16s(n int) []int16 {
 	v := make([]int16, max(n, 0))
 	for i := range v {
-		v[i] = int16(r.uint16()) //nolint:gosec // Java short.
+		v[i] = int16(r.uint16()) // #nosec G115: Java short.
 	}
 	return v
 }
@@ -127,7 +127,7 @@ func parseJavaBreakIteratorData(data []byte) (*javaWordBreakTables, error) {
 	}
 	t.bmpCategories = make([]int8, max(bmpDataLength, 0))
 	for i, b := range r.take(bmpDataLength) {
-		t.bmpCategories[i] = int8(b) //nolint:gosec // Java byte.
+		t.bmpCategories[i] = int8(b) // #nosec G115: Java byte.
 	}
 	t.supplementary = make([]int32, max(nonBMPDataLength, 0))
 	for i := range t.supplementary {
@@ -239,7 +239,7 @@ func (b *javaWordBreaker) previous() int {
 }
 
 func toCodePoint(high, low int) int {
-	return int(utf16.DecodeRune(rune(high), rune(low))) //nolint:gosec // UTF-16 code units, at most 0xFFFF.
+	return int(utf16.DecodeRune(rune(high), rune(low))) // #nosec G115: UTF-16 code units, at most 0xFFFF.
 }
 
 // The methods of RuleBasedBreakIterator.
@@ -325,7 +325,7 @@ func (b *javaWordBreaker) following(offset int) int {
 		}
 	}
 	for result != javaBreakDone && result <= offset {
-		last, beforeLast = int32(result)+1, last //nolint:gosec // At most the length of the text.
+		last, beforeLast = int32(result)+1, last // #nosec G115: At most the length of the text.
 		result = b.handleNext()
 	}
 	if last != 0 {
@@ -393,7 +393,7 @@ func (b *javaWordBreaker) handlePrevious() int {
 	b.visited = b.visited[:0]
 	b.pos = b.scanPrevious()
 	for _, key := range b.visited {
-		b.previousBreaks[key] = int32(b.pos) + 1 //nolint:gosec // At most the length of the text.
+		b.previousBreaks[key] = int32(b.pos) + 1 // #nosec G115: At most the length of the text.
 	}
 	return b.pos
 }
@@ -443,7 +443,7 @@ func javaCodePointAt(s []uint16, i int) int {
 
 func javaCodePointBefore(s []uint16, i int) int {
 	c2 := int(s[i-1])
-	if isLowSurrogate(c2) && i-2 >= 0 {
+	if isLowSurrogate(c2) && i >= 2 {
 		if c1 := int(s[i-2]); isHighSurrogate(c1) {
 			return toCodePoint(c1, c2)
 		}

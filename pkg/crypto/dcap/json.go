@@ -484,11 +484,10 @@ func jsonHex(v *jsonValue, name string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	b, err := hex.DecodeString(s)
-	if err != nil {
-		return nil, fmt.Errorf("invalid DCAP %s", name)
+	if b, decErr := hex.DecodeString(s); decErr == nil {
+		return b, nil
 	}
-	return b, nil
+	return nil, fmt.Errorf("invalid DCAP %s", name)
 }
 
 // jsonArrayItems is DcapJson.array: the value must be an array.

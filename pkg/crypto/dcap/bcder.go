@@ -350,7 +350,7 @@ func bcIdentifier(class byte, constructed bool, tagNo int) []byte {
 		first |= berConstructed
 	}
 	if tagNo < berHighTagNumber {
-		return []byte{first | byte(tagNo)} //nolint:gosec // Below 31.
+		return []byte{first | byte(tagNo)} // #nosec G115: Below 31.
 	}
 	out := []byte{first | berHighTagNumber}
 	var stack [5]byte
@@ -367,12 +367,12 @@ func bcIdentifier(class byte, constructed bool, tagNo int) []byte {
 func appendDERLength(out []byte, n int) []byte {
 	const longForm, maxShortForm, bitsPerOctet = 0x80, 0x7f, 8
 	if n <= maxShortForm {
-		return append(out, byte(n)) //nolint:gosec // At most 127.
+		return append(out, byte(n)) // #nosec G115: At most 127.
 	}
 	var octets []byte
 	for ; n > 0; n >>= bitsPerOctet {
 		octets = append([]byte{byte(n)}, octets...)
 	}
-	out = append(out, longForm|byte(len(octets))) //nolint:gosec // At most 8 octets.
+	out = append(out, longForm|byte(len(octets))) // #nosec G115: At most 8 octets.
 	return append(out, octets...)
 }

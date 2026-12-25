@@ -7,14 +7,16 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/wavesplatform/gowaves/pkg/crypto"
 	"github.com/wavesplatform/gowaves/pkg/crypto/bls"
 )
 
 func TestBuildTransaction(t *testing.T) {
-	const privateKey = "25Um7fKYkySZnweUEVAn9RLtxN5xHRd7iqpqYSMNQEeT"
+	sk, _, err := crypto.GenerateKeyPair([]byte("commit test"))
+	require.NoError(t, err)
 	for _, bind := range []bool{false, true} {
 		t.Run(fmt.Sprintf("bind-pop-to-sender=%t", bind), func(t *testing.T) {
-			args := []string{"commit", "-height", "3001", "-private-key", privateKey}
+			args := []string{"commit", "-height", "3001", "-private-key", sk.String()}
 			if bind {
 				args = append(args, "-bind-pop-to-sender")
 			}

@@ -93,7 +93,7 @@ func (s *Server) GetActivationStatus(ctx context.Context, req *g.ActivationStatu
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	res.VotingInterval = int32(sets.ActivationWindowSize(reqHeight))
+	res.VotingInterval = int32(sets.ActivationWindowSize(reqHeight)) // #nosec G115: the size of a voting window is small.
 	threshold, err := s.state.VotesForFeatureElection(reqHeight)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
