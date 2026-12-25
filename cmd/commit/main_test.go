@@ -12,8 +12,8 @@ import (
 )
 
 func TestBuildTransaction(t *testing.T) {
-	sk, _, err := crypto.GenerateKeyPair([]byte("commit test"))
-	require.NoError(t, err)
+	sk, _, skErr := crypto.GenerateKeyPair([]byte("commit test"))
+	require.NoError(t, skErr)
 	for _, bind := range []bool{false, true} {
 		t.Run(fmt.Sprintf("bind-pop-to-sender=%t", bind), func(t *testing.T) {
 			args := []string{"commit", "-height", "3001", "-private-key", sk.String()}
