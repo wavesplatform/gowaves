@@ -35,7 +35,7 @@ const (
 	goContainerName    = "go-node"
 
 	ScalaImageRepository = "wavesplatform/wavesnode"
-	ScalaImageTag        = "1.6.5"
+	ScalaImageTag        = "1.7.0"
 	goImageRepository    = "go-node"
 )
 

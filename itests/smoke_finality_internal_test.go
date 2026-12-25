@@ -33,7 +33,7 @@ type SmokeFinalitySuite struct {
 }
 
 func (s *SmokeFinalitySuite) SetupSuite() {
-	s.BaseSetupWithImages("ghcr.io/wavesplatform/waves", "block-time-logging",
+	s.BaseSetup(
 		config.WithFeatureSettingFromFile("feature_settings", "finality_supported_setting.json"),
 		config.WithGenerationPeriod(period),
 	)
