@@ -69,12 +69,13 @@ func (s *Server) featureActivationStatus(id int16, height uint64) (*g.FeatureAct
 		res.BlockchainStatus = g.FeatureActivationStatus_APPROVED
 	} else {
 		res.BlockchainStatus = g.FeatureActivationStatus_UNDEFINED
+		// As in Scala, the votes are reported only for a feature that is not approved yet.
+		supportingBlocks, vErr := s.state.VotesNumAtHeight(id, height)
+		if vErr != nil {
+			return nil, vErr
+		}
+		res.SupportingBlocks = int32(supportingBlocks) // #nosec G115: not more than the size of a voting window.
 	}
-	supportingBlocks, err := s.state.VotesNumAtHeight(id, height)
-	if err != nil {
-		return nil, err
-	}
-	res.SupportingBlocks = int32(supportingBlocks)
 	return res, nil
 }
 
@@ -92,10 +93,17 @@ func (s *Server) GetActivationStatus(ctx context.Context, req *g.ActivationStatu
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	res.VotingInterval = int32(sets.ActivationWindowSize(reqHeight))
-	res.VotingThreshold = int32(sets.VotesForFeatureElection(reqHeight))
-	prevCheck := reqHeight - (reqHeight % uint64(res.VotingInterval))
-	res.NextCheck = int32(prevCheck) + res.VotingInterval
+	res.VotingInterval = int32(sets.ActivationWindowSize(reqHeight)) // #nosec G115: the size of a voting window is small.
+	threshold, err := s.state.VotesForFeatureElection(reqHeight)
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	res.VotingThreshold = int32(threshold) // #nosec G115: the threshold is a number of blocks in a voting window.
+	// The next check is at the last height of the voting window, which includes the block at that height.
+	// There are no checks on a custom blockchain without the size of the window in its settings.
+	if res.VotingInterval != 0 {
+		res.NextCheck = ((req.Height-1)/res.VotingInterval + 1) * res.VotingInterval
+	}
 	features, err := s.allFeatures()
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())

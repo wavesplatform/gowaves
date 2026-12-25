@@ -56,24 +56,6 @@ func (a *NodeApi) rewardAtHeight(height proto.Height) (rewardInfoResponse, error
 		return rewardInfoResponse{}, errors.Wrap(err, "Failed get reward at height")
 	}
 
-	blockRewardDistributionActivated, err := a.state.IsActiveAtHeight(int16(settings.BlockRewardDistribution), height)
-	if err != nil {
-		return rewardInfoResponse{}, err
-	}
-	xtnBuyBackCessation, err := a.state.IsActiveAtHeight(int16(settings.XTNBuyBackCessation), height)
-	if err != nil {
-		return rewardInfoResponse{}, err
-	}
-
-	var daoAddress *proto.WavesAddress
-	var xtnBuybackAddress *proto.WavesAddress
-	if blockRewardDistributionActivated {
-		daoAddress = set.DAOAddress
-		if !xtnBuyBackCessation {
-			xtnBuybackAddress = set.XTNBuybackAddress
-		}
-	}
-
 	votes, err := a.state.RewardVotes(height)
 	if err != nil {
 		return rewardInfoResponse{}, errors.Wrap(err, "Failed get reward votes at height")
@@ -93,8 +75,9 @@ func (a *NodeApi) rewardAtHeight(height proto.Height) (rewardInfoResponse, error
 		VotingInterval:      set.BlockRewardVotingPeriod,
 		VotingThreshold:     set.BlockRewardVotingThreshold(),
 		Votes:               votes,
-		DAOAddress:          daoAddress,
-		XTNBuybackAddress:   xtnBuybackAddress,
+		// Like the Scala node, return the configured addresses regardless of the activated features.
+		DAOAddress:        set.DAOAddress,
+		XTNBuybackAddress: set.XTNBuybackAddress,
 	}, nil
 }
 

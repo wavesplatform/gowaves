@@ -116,6 +116,7 @@ func TestFinishRewardVoting(t *testing.T) {
 		initial = 600000000
 		up      = 700000000
 		down    = 500000000
+		none    = -1
 	)
 	tests := []struct {
 		vote                     int64
@@ -145,6 +146,9 @@ func TestFinishRewardVoting(t *testing.T) {
 		{up, 1, 0, initial, true},               //29
 		{up, 2, 0, initial, true},               //30 end of term
 		{down, 0, 0, initial + 50000000, true},  //31 start of term
+		{down, 0, 0, initial + 50000000, true},  // 32
+		{down, 0, 1, initial + 50000000, true},  // 33
+		{none, 0, 1, initial + 50000000, true},  // 34 end of term, the previous vote is kept
 	}
 	ids := genRandBlockIDs(t, len(tests)+1)
 	const (

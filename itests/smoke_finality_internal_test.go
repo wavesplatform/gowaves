@@ -33,7 +33,7 @@ type SmokeFinalitySuite struct {
 }
 
 func (s *SmokeFinalitySuite) SetupSuite() {
-	s.BaseSetupWithImages("ghcr.io/wavesplatform/waves", "block-time-logging",
+	s.BaseSetup(
 		config.WithFeatureSettingFromFile("feature_settings", "finality_supported_setting.json"),
 		config.WithGenerationPeriod(period),
 	)
@@ -294,25 +294,13 @@ func (s *SmokeFinalitySuite) nextPeriodStart(activationHeight proto.Height) prot
 	return uint64(res)
 }
 
-// commitmentTransaction creates and signs a CommitToGenerationWithProofs transaction.
+// commitmentTransaction creates and signs a CommitToGenerationWithProofs transaction with the proof of possession
+// in the form required by the Go node at the next height.
 func (s *SmokeFinalitySuite) commitmentTransaction(
 	acc config.AccountInfo, start uint32,
 ) *proto.CommitToGenerationWithProofs {
-	const ver = 1
-	ts, err := safecast.Convert[uint64](time.Now().UnixMilli())
-	require.NoError(s.T(), err)
-
-	_, cs, err := bls.ProvePoP(acc.BLSSecretKey, acc.BLSPublicKey, start)
-	require.NoError(s.T(), err)
-	ok, err := bls.VerifyPoP(acc.BLSPublicKey, start, cs)
-	require.NoError(s.T(), err)
-	assert.True(s.T(), ok)
-	f, err := safecast.Convert[uint64](fee)
-	require.NoError(s.T(), err)
-	tx := proto.NewUnsignedCommitToGenerationWithProofs(ver, acc.PublicKey, start, acc.BLSPublicKey, cs, f, ts)
-	err = tx.Sign(s.Cfg.BlockchainSettings.AddressSchemeCharacter, acc.SecretKey)
-	require.NoError(s.T(), err)
-	return tx
+	bound := provenInferenceActiveAtNextHeight(s.T(), s.Clients.GoClient)
+	return newCommitmentTransaction(s.T(), s.Cfg.BlockchainSettings.AddressSchemeCharacter, acc, start, bound)
 }
 
 func TestSmokeFinalitySuite(t *testing.T) {

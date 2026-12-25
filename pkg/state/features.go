@@ -3,7 +3,10 @@ package state
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sync"
 
 	"github.com/wavesplatform/gowaves/pkg/keyvalue"
@@ -207,6 +210,33 @@ func (f *features) activateFeature(featureID int16, r *activatedFeaturesRecord, 
 	return f.hs.addNewEntry(activatedFeature, keyBytes, recordBytes, blockID)
 }
 
+// withDerivedFinality returns the height given by the function for the feature. For feature 25 "Deterministic Finality"
+// it returns the height of feature 27 "Proven Inference", if that one is lower or if feature 25 has no height, because
+// feature 27 switches on feature 25 too.
+// The height is derived on each read and never stored, so a rollback of feature 27 restores the own activation of
+// feature 25. See Scala BlockchainFeatures.withFinality.
+func withDerivedFinality(featureID int16, heightOf func(featureID int16) (uint64, error)) (uint64, error) {
+	own, ownErr := heightOf(featureID)
+	if settings.Feature(featureID) != settings.DeterministicFinality {
+		return own, ownErr
+	}
+	hasOwn := ownErr == nil
+	if !hasOwn && !isNotFoundInHistoryOrDBErr(ownErr) {
+		return 0, ownErr
+	}
+	derived, err := heightOf(int16(settings.ProvenInference))
+	switch {
+	case err != nil && !isNotFoundInHistoryOrDBErr(err):
+		return 0, err
+	case err != nil:
+		return own, ownErr
+	case hasOwn:
+		return min(own, derived), nil
+	default:
+		return derived, nil
+	}
+}
+
 func (f *features) newestIsActivatedForNBlocks(featureID int16, n int) (bool, error) {
 	activationHeight, err := f.newestActivationHeight(featureID)
 	if err != nil {
@@ -228,7 +258,7 @@ func (f *features) newestIsActivated(featureID int16) (bool, error) {
 	if as, ok := f.activationCache[settings.Feature(featureID)]; ok {
 		return as.activated, nil
 	}
-	r, err := f.newestActivatedFeaturesRecord(featureID)
+	height, err := withDerivedFinality(featureID, f.newestRecordedActivationHeight)
 	if err != nil {
 		if errors.Is(err, keyvalue.ErrNotFound) || errors.Is(err, errEmptyHist) {
 			f.activationCache[settings.Feature(featureID)] = featureActivationState{activated: false}
@@ -236,7 +266,7 @@ func (f *features) newestIsActivated(featureID int16) (bool, error) {
 		}
 		return false, err
 	}
-	f.activationCache[settings.Feature(featureID)] = featureActivationState{activated: true, height: r.activationHeight}
+	f.activationCache[settings.Feature(featureID)] = featureActivationState{activated: true, height: height}
 	return true, nil
 }
 
@@ -246,7 +276,7 @@ func (f *features) isActivated(featureID int16) (bool, error) {
 	if as, ok := f.activationCache[settings.Feature(featureID)]; ok {
 		return as.activated, nil
 	}
-	r, err := f.activatedFeaturesRecord(featureID)
+	height, err := withDerivedFinality(featureID, f.recordedActivationHeight)
 	if err != nil {
 		if errors.Is(err, keyvalue.ErrNotFound) || errors.Is(err, errEmptyHist) {
 			f.activationCache[settings.Feature(featureID)] = featureActivationState{activated: false}
@@ -254,7 +284,7 @@ func (f *features) isActivated(featureID int16) (bool, error) {
 		}
 		return false, err
 	}
-	f.activationCache[settings.Feature(featureID)] = featureActivationState{activated: true, height: r.activationHeight}
+	f.activationCache[settings.Feature(featureID)] = featureActivationState{activated: true, height: height}
 	return true, nil
 }
 
@@ -263,11 +293,8 @@ func (f *features) newestIsActivatedAtHeight(featureID int16, height uint64) boo
 	if err == nil {
 		return height >= activationHeight
 	}
-	approvalHeight, err := f.newestApprovalHeight(featureID)
-	if err == nil && height >= approvalHeight {
-		return (height - approvalHeight) >= f.settings.ActivationWindowSize(height)
-	}
-	return false
+	approvalHeight, err := f.newestSchedulingApprovalHeight(featureID)
+	return err == nil && height >= f.settings.FeatureActivationHeight(approvalHeight)
 }
 
 func (f *features) isActivatedAtHeight(featureID int16, height uint64) bool {
@@ -275,45 +302,60 @@ func (f *features) isActivatedAtHeight(featureID int16, height uint64) bool {
 	if err == nil {
 		return height >= activationHeight
 	}
-	approvalHeight, err := f.approvalHeight(featureID)
-	if err == nil && height >= approvalHeight {
-		return (height - approvalHeight) >= f.settings.ActivationWindowSize(height)
-	}
-	return false
+	approvalHeight, err := withDerivedFinality(featureID, f.approvalHeight)
+	return err == nil && height >= f.settings.FeatureActivationHeight(approvalHeight)
 }
 
-func (f *features) newestActivatedFeaturesRecord(featureID int16) (*activatedFeaturesRecord, error) {
+// newestIsProvenInferenceActivatedAtHeight reports whether feature 27 "Proven Inference" is activated
+// at the given height, taking into account the not yet flushed changes.
+// The feature switches on Deterministic Finality with the Finality Improvements rules, Ride V10 with long proofs,
+// Work Boost, and the block reward of 30 WAVES with its own distribution.
+func (f *features) newestIsProvenInferenceActivatedAtHeight(height uint64) bool {
+	return f.newestIsActivatedAtHeight(int16(settings.ProvenInference), height)
+}
+
+// isProvenInferenceActivatedAtHeight reports whether feature 27 "Proven Inference" is activated
+// at the given height according to the flushed state.
+func (f *features) isProvenInferenceActivatedAtHeight(height uint64) bool {
+	return f.isActivatedAtHeight(int16(settings.ProvenInference), height)
+}
+
+// newestRecordedActivationHeight returns the activation height from the own activation record of the feature,
+// taking into account the not yet flushed changes.
+// It doesn't derive the activation of feature 25, see withDerivedFinality.
+func (f *features) newestRecordedActivationHeight(featureID int16) (uint64, error) {
 	key := activatedFeaturesKey{featureID: featureID}
 	keyBytes, err := key.bytes()
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	recordBytes, err := f.hs.newestTopEntryData(keyBytes)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	var record activatedFeaturesRecord
 	if err := record.unmarshalBinary(recordBytes); err != nil {
-		return nil, err
+		return 0, err
 	}
-	return &record, nil
+	return record.activationHeight, nil
 }
 
-func (f *features) activatedFeaturesRecord(featureID int16) (*activatedFeaturesRecord, error) {
+// recordedActivationHeight does the same as newestRecordedActivationHeight, but according to the flushed state.
+func (f *features) recordedActivationHeight(featureID int16) (uint64, error) {
 	key := activatedFeaturesKey{featureID: featureID}
 	keyBytes, err := key.bytes()
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	recordBytes, err := f.hs.topEntryData(keyBytes)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	var record activatedFeaturesRecord
 	if err := record.unmarshalBinary(recordBytes); err != nil {
-		return nil, err
+		return 0, err
 	}
-	return &record, nil
+	return record.activationHeight, nil
 }
 
 func (f *features) newestActivationHeight(featureID int16) (uint64, error) {
@@ -325,12 +367,12 @@ func (f *features) newestActivationHeight(featureID int16) (uint64, error) {
 		}
 		return 0, keyvalue.ErrNotFound
 	}
-	record, err := f.newestActivatedFeaturesRecord(featureID)
+	height, err := withDerivedFinality(featureID, f.newestRecordedActivationHeight)
 	if err != nil {
 		return 0, err
 	}
-	f.activationCache[settings.Feature(featureID)] = featureActivationState{activated: true, height: record.activationHeight}
-	return record.activationHeight, nil
+	f.activationCache[settings.Feature(featureID)] = featureActivationState{activated: true, height: height}
+	return height, nil
 }
 
 func (f *features) activationHeight(featureID int16) (uint64, error) {
@@ -342,12 +384,12 @@ func (f *features) activationHeight(featureID int16) (uint64, error) {
 		}
 		return 0, keyvalue.ErrNotFound
 	}
-	record, err := f.activatedFeaturesRecord(featureID)
+	height, err := withDerivedFinality(featureID, f.recordedActivationHeight)
 	if err != nil {
 		return 0, err
 	}
-	f.activationCache[settings.Feature(featureID)] = featureActivationState{activated: true, height: record.activationHeight}
-	return record.activationHeight, nil
+	f.activationCache[settings.Feature(featureID)] = featureActivationState{activated: true, height: height}
+	return height, nil
 }
 
 func (f *features) printApprovalLog(featureID int16, height uint64) {
@@ -435,6 +477,13 @@ func (f *features) newestApprovalHeight(featureID int16) (uint64, error) {
 	return record.approvalHeight, nil
 }
 
+// newestSchedulingApprovalHeight returns the height of the approval that schedules the activation of the feature.
+// It differs from newestApprovalHeight for feature 25 only, which is also scheduled by the approval of feature 27.
+// The activation window never shrinks, so the earliest approval gives the earliest activation.
+func (f *features) newestSchedulingApprovalHeight(featureID int16) (uint64, error) {
+	return withDerivedFinality(featureID, f.newestApprovalHeight)
+}
+
 func (f *features) approvalHeight(featureID int16) (uint64, error) {
 	key := approvedFeaturesKey{featureID: featureID}
 	keyBytes, err := key.bytes()
@@ -452,14 +501,34 @@ func (f *features) approvalHeight(featureID int16) (uint64, error) {
 	return record.approvalHeight, nil
 }
 
-func (f *features) newestIsElected(height uint64, featureID int16) (bool, error) {
-	votes, err := f.newestFeatureVotes(featureID)
-	if err != nil {
-		return false, err
-	}
-	return votes >= f.settings.VotesForFeatureElection(height), nil
+// newestVotesForFeatureElection returns the number of votes that approves a feature at the end of the voting window
+// at the given height, taking into account the not yet flushed changes.
+func (f *features) newestVotesForFeatureElection(height proto.Height) uint64 {
+	return f.electionThreshold(height, f.newestIsProvenInferenceActivatedAtHeight(height))
 }
 
+// votesForFeatureElection does the same as newestVotesForFeatureElection, but according to the flushed state.
+func (f *features) votesForFeatureElection(height proto.Height) uint64 {
+	return f.electionThreshold(height, f.isProvenInferenceActivatedAtHeight(height))
+}
+
+// electionThreshold returns the number of votes that approves a feature at the end of the voting window at the height.
+// From the activation of feature 27 "Proven Inference" it is two thirds of the window, rounded down, but at least 1 and
+// not more than the number in the settings. See Scala Blockchain.blocksForFeatureActivation.
+func (f *features) electionThreshold(height proto.Height, isProvenInferenceActivated bool) uint64 {
+	const (
+		thresholdNumerator   = 2
+		thresholdDenominator = 3
+	)
+	configured := f.settings.VotesForFeatureElection(height)
+	if !isProvenInferenceActivated {
+		return configured
+	}
+	return min(configured, max(1, f.settings.ActivationWindowSize(height)*thresholdNumerator/thresholdDenominator))
+}
+
+// resetVotes sets the stored vote counters to zero.
+// It must be called with the ID of the first block of a voting window.
 func (f *features) resetVotes(blockID proto.BlockID) error {
 	iter, err := f.hs.newNewestTopEntryIterator(featureVote)
 	if err != nil {
@@ -489,50 +558,66 @@ func (f *features) resetVotes(blockID proto.BlockID) error {
 	return nil
 }
 
-// Check voting results, update approval list, reset voting list.
-func (f *features) approveFeatures(curHeight uint64, blockID proto.BlockID) error {
-	iter, err := f.hs.newNewestTopEntryIterator(featureVote)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		iter.Release()
-		if itErr := iter.Error(); itErr != nil {
-			slog.Error("Iterator error", logging.Error(itErr))
-			panic(itErr)
+// approveFeatures approves the features that have enough votes at the end of the voting window at curHeight.
+// The previousVotes are the votes of the window without its last block, the block at curHeight. The lastBlockVotes are
+// the features of the last block, and blockID is its ID.
+// The stored counters are not used here, see stateManager.votesBeforeLastBlock.
+// Features with an activation height in the settings are never approved by votes.
+func (f *features) approveFeatures(
+	curHeight uint64, previousVotes map[int16]uint64, lastBlockVotes []int16, blockID proto.BlockID,
+) error {
+	threshold := f.newestVotesForFeatureElection(curHeight)
+	// Before feature 27 a feature voted for only in the last block is never approved, even if one vote is enough.
+	lastBlockIsEnough := threshold == 1 && f.newestIsProvenInferenceActivatedAtHeight(curHeight)
+	votes := votesOfWindow(previousVotes, lastBlockVotes, lastBlockIsEnough)
+	for _, featureID := range slices.Sorted(maps.Keys(votes)) {
+		if votes[featureID] < threshold || f.isActivatedBySettings(featureID) {
+			continue
 		}
-	}()
-
-	for iter.Next() {
-		// Iterate the voting list.
-		key := keyvalue.SafeKey(iter)
-		var k votesFeaturesKey
-		if err = k.unmarshal(key); err != nil {
-			return err
-		}
-		alreadyApproved, err := f.newestIsApproved(k.featureID)
+		alreadyApproved, err := f.newestIsApproved(featureID)
 		if err != nil {
 			return err
 		}
 		if alreadyApproved {
 			continue
 		}
-		elected, err := f.newestIsElected(curHeight, k.featureID)
-		if err != nil {
-			return err
-		}
-		if elected {
-			// Add feature to the list of approved.
-			r := &approvedFeaturesRecord{curHeight}
-			if err := f.approveFeature(k.featureID, r, blockID); err != nil {
-				return err
-			}
+		// Add feature to the list of approved.
+		if afErr := f.approveFeature(featureID, &approvedFeaturesRecord{curHeight}, blockID); afErr != nil {
+			return afErr
 		}
 	}
 	return nil
 }
 
-// Update activation list.
+// isActivatedBySettings reports whether the feature is activated at the sponsored invoke fee fix height regardless of
+// the voting. In Scala it is a pre-activated feature with a height above the genesis block. The features activated by
+// the genesis block are already approved, so they are not checked here.
+func (f *features) isActivatedBySettings(featureID int16) bool {
+	return f.settings.SponsoredInvokeFeeFixHeight != 0 &&
+		slices.Contains(featuresActivatedAtSponsoredInvokeFeeFixHeight(), settings.Feature(featureID))
+}
+
+// votesOfWindow adds the votes of the last block of the voting window to the votes of its previous blocks.
+// The result has only the features that can be approved: a feature voted for only in the last block is there only if
+// lastBlockIsEnough is true.
+// A feature repeated in the last block has one vote there. See Scala RocksDBWriter.featuresApprovedWithBlock.
+func votesOfWindow(previousVotes map[int16]uint64, lastBlockVotes []int16, lastBlockIsEnough bool) map[int16]uint64 {
+	votes := make(map[int16]uint64, len(previousVotes)+len(lastBlockVotes))
+	maps.Copy(votes, previousVotes)
+	for i, featureID := range lastBlockVotes {
+		if slices.Contains(lastBlockVotes[:i], featureID) {
+			continue
+		}
+		if _, ok := previousVotes[featureID]; ok || lastBlockIsEnough {
+			votes[featureID]++
+		}
+	}
+	return votes
+}
+
+// activateFeatures activates the approved features with the activation height at curHeight or before it,
+// see FunctionalitySettings.FeatureActivationHeight.
+// It must be called before the block at curHeight is applied, because the new rules are already valid for that block.
 func (f *features) activateFeatures(curHeight uint64, blockID proto.BlockID) error {
 	f.clearCache()
 	iter, err := f.hs.newNewestTopEntryIterator(approvedFeature)
@@ -553,38 +638,25 @@ func (f *features) activateFeatures(curHeight uint64, blockID proto.BlockID) err
 		if err = k.unmarshal(keyvalue.SafeKey(iter)); err != nil {
 			return err
 		}
-		alreadyActivated, err := f.newestIsActivated(k.featureID)
-		if err != nil {
-			return err
+		// Look at the own record: feature 25 activated by feature 27 still needs its record when its own time comes.
+		_, err = f.newestRecordedActivationHeight(k.featureID)
+		if err == nil {
+			continue // Already activated.
 		}
-		if alreadyActivated {
-			continue
+		if !isNotFoundInHistoryOrDBErr(err) {
+			return err
 		}
 		approvalHeight, err := f.newestApprovalHeight(k.featureID)
 		if err != nil {
 			return err
 		}
-		needToActivate := false
-		if curHeight >= approvalHeight {
-			needToActivate = (curHeight - approvalHeight) >= f.settings.ActivationWindowSize(curHeight)
-		}
-		if needToActivate {
+		if curHeight >= f.settings.FeatureActivationHeight(approvalHeight) {
 			// Add feature to the list of activated.
 			r := &activatedFeaturesRecord{curHeight}
 			if err := f.activateFeature(k.featureID, r, blockID); err != nil {
 				return err
 			}
 		}
-	}
-	return nil
-}
-
-func (f *features) finishVoting(curHeight uint64, blockID proto.BlockID) error {
-	if err := f.activateFeatures(curHeight, blockID); err != nil {
-		return err
-	}
-	if err := f.approveFeatures(curHeight, blockID); err != nil {
-		return err
 	}
 	return nil
 }
@@ -613,6 +685,36 @@ func (f *features) allFeatures() ([]int16, error) {
 		list = append(list, k.featureID)
 	}
 	return list, nil
+}
+
+// checkActivatedFeatures returns an error if the flushed state has an activated feature that is unknown or not
+// implemented. Such a state was created by another version of the node: this one stops before it stores the activation.
+func (f *features) checkActivatedFeatures() (err error) {
+	iter, err := f.hs.newTopEntryIterator(activatedFeature)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		iter.Release()
+		err = errors.Join(err, iter.Error())
+	}()
+
+	for iter.Next() {
+		var k activatedFeaturesKey
+		if kErr := k.unmarshal(iter.Key()); kErr != nil {
+			return kErr
+		}
+		if info, ok := f.definedFeaturesInfo[settings.Feature(k.featureID)]; ok && info.Implemented {
+			continue
+		}
+		var r activatedFeaturesRecord
+		if rErr := r.unmarshalBinary(iter.Value()); rErr != nil {
+			return rErr
+		}
+		return fmt.Errorf("feature %d activated at height %d is unknown or not implemented in this version of the node: "+
+			"update the node or import the blockchain from scratch", k.featureID, r.activationHeight)
+	}
+	return nil
 }
 
 func (f *features) clearCache() {

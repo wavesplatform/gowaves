@@ -145,6 +145,8 @@ func newTreeEstimatorV1(tree *ast.Tree) (*treeEstimatorV1, error) {
 		r.scope = newEstimationScopeV1(ConstantsV8, CatalogueV8)
 	case ast.LibV9:
 		r.scope = newEstimationScopeV1(ConstantsV9, CatalogueV9)
+	case ast.LibV10:
+		r.scope = newEstimationScopeV1(ConstantsV10, CatalogueV10)
 	default:
 		return nil, errors.Errorf("unsupported library version %d", tree.LibVersion)
 	}

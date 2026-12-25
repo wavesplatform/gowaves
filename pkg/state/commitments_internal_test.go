@@ -225,3 +225,103 @@ func generateRandomDigest(t testing.TB) crypto.Digest {
 	require.NoError(t, err)
 	return d
 }
+
+// TestCommitmentsNewestIsCommitted checks that the cached addresses of the committed generators follow the changes
+// of the commitments record: commitments added to the period, other periods and a rollback.
+func TestCommitmentsNewestIsCommitted(t *testing.T) {
+	const (
+		scheme      = proto.MainNetScheme
+		periodStart = uint32(1_000_000)
+		nextPeriod  = uint32(1_000_010)
+		thirdPeriod = uint32(1_000_020)
+	)
+	to := createStorageObjects(t, true)
+	cms := generateCommitments(t, 3)
+	addrs := make([]proto.WavesAddress, len(cms))
+	for i, cm := range cms {
+		a, err := proto.NewAddressFromPublicKey(scheme, cm.GeneratorPK)
+		require.NoError(t, err)
+		addrs[i] = a
+	}
+	isCommitted := func(periodStart uint32, addr proto.WavesAddress) bool {
+		ok, err := to.entities.commitments.newestIsCommitted(periodStart, addr, scheme)
+		require.NoError(t, err)
+		return ok
+	}
+	store := func(periodStart uint32, cm commitmentItem) proto.BlockID {
+		blockID := generateRandomBlockID(t)
+		to.addBlock(t, blockID)
+		err := to.entities.commitments.store(periodStart, cm.GeneratorPK, cm.EndorserPK, generateRandomDigest(t),
+			blockID)
+		require.NoError(t, err)
+		to.flush(t)
+		return blockID
+	}
+
+	assert.False(t, isCommitted(periodStart, addrs[0]), "no commitments")
+
+	firstBlock := store(periodStart, cms[0])
+	assert.True(t, isCommitted(periodStart, addrs[0]))
+	assert.False(t, isCommitted(periodStart, addrs[1]))
+
+	store(periodStart, cms[1])
+	assert.True(t, isCommitted(periodStart, addrs[0]))
+	assert.True(t, isCommitted(periodStart, addrs[1]), "a commitment added after the addresses were cached")
+	assert.False(t, isCommitted(periodStart, addrs[2]))
+
+	store(nextPeriod, cms[2])
+	store(thirdPeriod, cms[1])
+	assert.True(t, isCommitted(nextPeriod, addrs[2]))
+	assert.False(t, isCommitted(nextPeriod, addrs[0]))
+	assert.True(t, isCommitted(thirdPeriod, addrs[1]), "more periods than cached")
+	assert.False(t, isCommitted(thirdPeriod, addrs[2]))
+	assert.True(t, isCommitted(periodStart, addrs[1]), "an evicted period")
+
+	to.fullRollbackBlockClearCache(t, firstBlock)
+	assert.True(t, isCommitted(periodStart, addrs[0]))
+	assert.False(t, isCommitted(periodStart, addrs[1]), "a commitment removed by the rollback")
+	assert.False(t, isCommitted(nextPeriod, addrs[2]), "a period removed by the rollback")
+}
+
+// TestCommitmentsNewestIsCommittedReset checks that the cached addresses of the committed generators follow
+// the commitments of the block being applied and are dropped together with them on reset.
+func TestCommitmentsNewestIsCommittedReset(t *testing.T) {
+	const (
+		scheme      = proto.MainNetScheme
+		periodStart = uint32(1_000_000)
+	)
+	to := createStorageObjects(t, true)
+	cms := generateCommitments(t, 2)
+	addrs := make([]proto.WavesAddress, len(cms))
+	for i, cm := range cms {
+		a, err := proto.NewAddressFromPublicKey(scheme, cm.GeneratorPK)
+		require.NoError(t, err)
+		addrs[i] = a
+	}
+	isCommitted := func(addr proto.WavesAddress) bool {
+		ok, err := to.entities.commitments.newestIsCommitted(periodStart, addr, scheme)
+		require.NoError(t, err)
+		return ok
+	}
+	store := func(cm commitmentItem, blockID proto.BlockID) {
+		err := to.entities.commitments.store(periodStart, cm.GeneratorPK, cm.EndorserPK, generateRandomDigest(t),
+			blockID)
+		require.NoError(t, err)
+	}
+
+	firstBlock := generateRandomBlockID(t)
+	to.addBlock(t, firstBlock)
+	store(cms[0], firstBlock)
+	to.flush(t)
+	assert.True(t, isCommitted(addrs[0]))
+	assert.False(t, isCommitted(addrs[1]))
+
+	secondBlock := generateRandomBlockID(t)
+	to.addBlock(t, secondBlock)
+	store(cms[1], secondBlock)
+	assert.True(t, isCommitted(addrs[1]), "a commitment of the block being applied")
+
+	to.entities.reset()
+	assert.True(t, isCommitted(addrs[0]))
+	assert.False(t, isCommitted(addrs[1]), "a commitment discarded by reset")
+}

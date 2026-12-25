@@ -733,18 +733,22 @@ func TestSecP256EstimationVerifier(t *testing.T) {
 		expectedComplexityAfterV4  = 43
 		expectedComplexityBeforeV4 = expectedComplexityAfterV4 + 3 // because of 3 arguments
 		scriptTmpl                 = `
-			{-# STDLIB_VERSION 9 #-}
+			{-# STDLIB_VERSION %d #-}
 			{-# CONTENT_TYPE EXPRESSION #-}
 			{-# SCRIPT_TYPE ACCOUNT #-}
 			p256Verify(base16'%s', base16'%s', base16'%s')`
 	)
-	tree, errs := ridec.CompileToTree(fmt.Sprintf(scriptTmpl, a.msg, a.sig, a.pk))
-	require.NoError(t, stderrs.Join(errs...))
-	require.Equal(t, ast.LibV9, tree.LibVersion)
-	estimationTest(t, tree, 1, expectedComplexityBeforeV4)
-	estimationTest(t, tree, 2, expectedComplexityBeforeV4)
-	estimationTest(t, tree, 3, expectedComplexityBeforeV4)
-	estimationTest(t, tree, 4, expectedComplexityAfterV4)
+	for _, v := range []ast.LibraryVersion{ast.LibV9, ast.LibV10} {
+		t.Run(fmt.Sprintf("V%d", v), func(t *testing.T) {
+			tree, errs := ridec.CompileToTree(fmt.Sprintf(scriptTmpl, v, a.msg, a.sig, a.pk))
+			require.NoError(t, stderrs.Join(errs...))
+			require.Equal(t, v, tree.LibVersion)
+			estimationTest(t, tree, 1, expectedComplexityBeforeV4)
+			estimationTest(t, tree, 2, expectedComplexityBeforeV4)
+			estimationTest(t, tree, 3, expectedComplexityBeforeV4)
+			estimationTest(t, tree, 4, expectedComplexityAfterV4)
+		})
+	}
 }
 
 func TestSecP256EstimationDApp(t *testing.T) {
@@ -765,7 +769,7 @@ func TestSecP256EstimationDApp(t *testing.T) {
 	}
 	const (
 		scriptTmpl = `
-			{-# STDLIB_VERSION 9 #-}
+			{-# STDLIB_VERSION %d #-}
 			{-# CONTENT_TYPE DAPP #-}
 			{-# SCRIPT_TYPE ACCOUNT #-}
 			@Callable(i)
@@ -775,13 +779,17 @@ func TestSecP256EstimationDApp(t *testing.T) {
 			}`
 	)
 	// TODO: compare with scala node results
-	tree, errs := ridec.CompileToTree(fmt.Sprintf(scriptTmpl, a.msg, a.sig, a.pk))
-	require.NoError(t, stderrs.Join(errs...))
-	require.Equal(t, ast.LibV9, tree.LibVersion)
-	estimationTest(t, tree, 1, 69)
-	estimationTest(t, tree, 2, 69)
-	estimationTest(t, tree, 3, 52)
-	estimationTest(t, tree, 4, 46)
+	for _, v := range []ast.LibraryVersion{ast.LibV9, ast.LibV10} {
+		t.Run(fmt.Sprintf("V%d", v), func(t *testing.T) {
+			tree, errs := ridec.CompileToTree(fmt.Sprintf(scriptTmpl, v, a.msg, a.sig, a.pk))
+			require.NoError(t, stderrs.Join(errs...))
+			require.Equal(t, v, tree.LibVersion)
+			estimationTest(t, tree, 1, 69)
+			estimationTest(t, tree, 2, 69)
+			estimationTest(t, tree, 3, 52)
+			estimationTest(t, tree, 4, 46)
+		})
+	}
 }
 
 func TestValidateTDXCertificateChainEstimationVerifier(t *testing.T) {
@@ -789,7 +797,7 @@ func TestValidateTDXCertificateChainEstimationVerifier(t *testing.T) {
 			{-# STDLIB_VERSION 9 #-}
 			{-# CONTENT_TYPE EXPRESSION #-}
 			{-# SCRIPT_TYPE ACCOUNT #-}
-			let cert = validateTDXCertificateChain([base64'%s', base64'%s', base64'%s'], [base64'%s', base64'%s'], %d)
+			let cert = validateCertificateChain([base64'%s', base64'%s', base64'%s'], [base64'%s', base64'%s'], %d)
 			cert == base64'%s'`
 
 	certificates := loadCertificates(t, "../crypto/testdata/tdx-cert-chain.pem")
@@ -828,7 +836,7 @@ func TestValidateTDXCertificatesChainEstimationDApp(t *testing.T) {
 			{-# SCRIPT_TYPE ACCOUNT #-}
 			@Callable(i)
 			func call() = {
-				let c = validateTDXCertificateChain([base64'%s', base64'%s', base64'%s'], [base64'%s', base64'%s'], %d)
+				let c = validateCertificateChain([base64'%s', base64'%s', base64'%s'], [base64'%s', base64'%s'], %d)
 				[BinaryEntry("cert", c)]
 			}`
 

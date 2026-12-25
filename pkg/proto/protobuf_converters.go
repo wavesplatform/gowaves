@@ -685,6 +685,19 @@ func (c *ProtobufConverter) proofs(proofs [][]byte) *ProofsV1 {
 	return r
 }
 
+// orderProofs converts order proofs, which are always limited by LegacyMaxProofSize.
+func (c *ProtobufConverter) orderProofs(proofs [][]byte) *ProofsV1 {
+	r := c.proofs(proofs)
+	if c.err != nil {
+		return nil
+	}
+	if err := validOrderProofs(r); err != nil {
+		c.err = err
+		return nil
+	}
+	return r
+}
+
 func (c *ProtobufConverter) proof(proofs [][]byte) *crypto.Signature {
 	if c.err != nil {
 		return nil
@@ -817,20 +830,20 @@ func (c *ProtobufConverter) extractOrder(o *g.Order) Order {
 	case 2:
 		order = &OrderV2{
 			Version:   orderVersion,
-			Proofs:    c.proofs(o.Proofs),
+			Proofs:    c.orderProofs(o.Proofs),
 			OrderBody: body,
 		}
 	case 3:
 		order = &OrderV3{
 			Version:         orderVersion,
-			Proofs:          c.proofs(o.Proofs),
+			Proofs:          c.orderProofs(o.Proofs),
 			OrderBody:       body,
 			MatcherFeeAsset: c.extractOptionalAsset(o.MatcherFee),
 		}
 	case 4:
 		orderV4 := OrderV4{
 			Version:         orderVersion,
-			Proofs:          c.proofs(o.Proofs),
+			Proofs:          c.orderProofs(o.Proofs),
 			OrderBody:       body,
 			MatcherFeeAsset: c.extractOptionalAsset(o.MatcherFee),
 			PriceMode:       priceMode,
@@ -1900,6 +1913,15 @@ func (c *ProtobufConverter) challengedHeader(pbCh *g.Block_Header_ChallengedHead
 	if pbCh == nil { // valid case, pb challenged header can be empty
 		return nil
 	}
+	var finalizationVoting *FinalizationVoting
+	if pbCh.FinalizationVoting != nil {
+		fv, err := c.FinalizationVoting(pbCh.FinalizationVoting)
+		if err != nil {
+			c.err = errors.Wrap(err, "failed to convert finalization voting of challenged header")
+			return nil
+		}
+		finalizationVoting = &fv
+	}
 	return &ChallengedHeader{
 		Timestamp:          uint64(pbCh.Timestamp), // #nosec G115: timestamp is validated elsewhere.
 		GenSignature:       pbCh.GenerationSignature,
@@ -1907,8 +1929,9 @@ func (c *ProtobufConverter) challengedHeader(pbCh *g.Block_Header_ChallengedHead
 		Features:           c.features(pbCh.FeatureVotes),
 		GeneratorPublicKey: c.publicKey(pbCh.Generator),
 		RewardVote:         pbCh.RewardVote,
-		StateHash:          c.digest(pbCh.StateHash),
+		StateHash:          c.stateHash(pbCh.StateHash),
 		BlockSignature:     c.signature(pbCh.HeaderSignature),
+		FinalizationVoting: finalizationVoting,
 	}
 }
 

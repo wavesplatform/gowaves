@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -12,9 +13,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/wavesplatform/gowaves/pkg/crypto"
+	"github.com/wavesplatform/gowaves/pkg/crypto/bls"
 	"github.com/wavesplatform/gowaves/pkg/proto"
 	"github.com/wavesplatform/gowaves/pkg/ride"
 	"github.com/wavesplatform/gowaves/pkg/ride/ast"
+	"github.com/wavesplatform/gowaves/pkg/ride/compiler"
 	"github.com/wavesplatform/gowaves/pkg/ride/serialization"
 	"github.com/wavesplatform/gowaves/pkg/settings"
 )
@@ -629,35 +632,45 @@ func TestCheckEthExchangeWithPaddedOrderSig(t *testing.T) {
 	t.Run("NoRideV6", func(t *testing.T) {
 		const expErrStr = "order2 features checks failed: " +
 			"ethereum order is not allowed before metamask feature activation"
-		t.Run("NoDeterministicFinalityActivation", func(t *testing.T) {
+		t.Run("NoStrictChecksFeatures", func(t *testing.T) {
 			to, info := createEnv(t)
 			_, err := to.tc.checkExchangeWithProofs(tx, info)
 			assert.EqualError(t, err, expErrStr)
 		})
-		// TODO: uncomment when DeterministicFinality feature will be set to implemented.
-		/*
-			t.Run("DeterministicFinalityActivated", func(t *testing.T) {
-				to, info := createEnv(t, settings.DeterministicFinality)
-				_, err := to.tc.checkExchangeWithProofs(tx, info)
-				assert.EqualError(t, err, expErrStr)
-			})
-		*/
+		t.Run("DeterministicFinalityActivated", func(t *testing.T) {
+			to, info := createEnv(t, settings.DeterministicFinality)
+			_, err := to.tc.checkExchangeWithProofs(tx, info)
+			assert.EqualError(t, err, expErrStr)
+		})
 	})
-	t.Run("NoDeterministicFinalityActivation", func(t *testing.T) {
+	// Mirrors Scala StrictEthSignatureChecksSpec: the strict checks are off with none of their features
+	// and on with any one of them alone.
+	t.Run("NoStrictChecksFeatures", func(t *testing.T) {
 		to, info := createEnv(t, settings.RideV6)
 		_, err := to.tc.checkExchangeWithProofs(tx, info)
 		assert.NoError(t, err)
 	})
-	// TODO: uncomment when DeterministicFinality feature will be set to implemented.
-	/*
-		t.Run("DeterministicFinalityActivated", func(t *testing.T) {
+	t.Run("UnrelatedFeature", func(t *testing.T) {
+		to, info := createEnv(t, settings.RideV6, settings.LightNode)
+		_, err := to.tc.checkExchangeWithProofs(tx, info)
+		assert.NoError(t, err)
+	})
+	for _, tc := range []struct {
+		name    string
+		feature settings.Feature
+	}{
+		{name: "DeterministicFinalityActivated", feature: settings.DeterministicFinality},
+		{name: "AdjustedBlockRewardDistributionActivated", feature: settings.AdjustedBlockRewardDistribution},
+		{name: "ProvenInferenceActivated", feature: settings.ProvenInference},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			const expErrStr = "order2 features checks failed: " +
 				"invalid original EIP-712 signature length for ethereum order: got 129, want 65"
-			to, info := createEnv(t, settings.RideV6, settings.DeterministicFinality)
+			to, info := createEnv(t, settings.RideV6, tc.feature)
 			_, err := to.tc.checkExchangeWithProofs(tx, info)
 			assert.EqualError(t, err, expErrStr)
 		})
-	*/
+	}
 }
 
 func TestCheckLeaseWithSig(t *testing.T) {
@@ -1001,6 +1014,70 @@ func TestCheckSetScriptWithProofs(t *testing.T) {
 	assert.Error(t, err, "checkSetScriptWithProofs did not fail with invalid timestamp")
 }
 
+// TestCheckSetScriptWithProofsRideV9AndV10Activation mirrors Scala SetScriptTransactionDiffTest
+// "RIDE V10 scripts require Proven Inference".
+func TestCheckSetScriptWithProofsRideV9AndV10Activation(t *testing.T) {
+	compile := func(t *testing.T, version ast.LibraryVersion) []byte {
+		src := fmt.Sprintf(`
+			{-# STDLIB_VERSION %d #-}
+			{-# CONTENT_TYPE EXPRESSION #-}
+			{-# SCRIPT_TYPE ACCOUNT #-}
+			sigVerify(tx.bodyBytes, tx.proofs[0], tx.senderPublicKey)`, version)
+		scriptBytes, compileErrs := compiler.Compile(src, false, true)
+		require.NoError(t, errors.Join(compileErrs...))
+		return scriptBytes
+	}
+	createEnv := func(t *testing.T, fs ...settings.Feature) (*checkerTestObjects, *checkerInfo) {
+		info := defaultCheckerInfo()
+		info.rideV5Activated = true
+		info.rideV6Activated = true
+		to := createCheckerTestObjects(t, info)
+		to.stor.activateSponsorship(t)
+		to.stor.activateFeature(t, int16(settings.SmartAccounts))
+		for _, f := range fs {
+			to.stor.activateFeature(t, int16(f))
+		}
+		return to, info
+	}
+	uptoLightNode := []settings.Feature{settings.Ride4DApps, settings.BlockV5, settings.RideV5, settings.RideV6,
+		settings.BlockRewardDistribution, settings.LightNode}
+	deterministicFinality := append(slices.Clone(uptoLightNode), settings.DeterministicFinality)
+	provenInference := append(slices.Clone(deterministicFinality), settings.ProvenInference)
+	provenInferenceAlone := append(slices.Clone(uptoLightNode), settings.ProvenInference)
+
+	scriptV9 := compile(t, ast.LibV9)
+	scriptV10 := compile(t, ast.LibV10)
+
+	t.Run("NoV9Features", func(t *testing.T) {
+		to, info := createEnv(t, uptoLightNode...)
+		_, err := to.tc.checkSetScriptWithProofs(createSetScriptWithProofs(t, scriptV9), info)
+		assert.ErrorContains(t, err, "DeterministicFinality feature must be activated for scripts version 9")
+	})
+	t.Run("DeterministicFinality", func(t *testing.T) {
+		to, info := createEnv(t, deterministicFinality...)
+		_, err := to.tc.checkSetScriptWithProofs(createSetScriptWithProofs(t, scriptV10), info)
+		assert.ErrorContains(t, err, "ProvenInference feature must be activated for scripts version 10")
+		_, err = to.tc.checkSetScriptWithProofs(createSetScriptWithProofs(t, scriptV9), info)
+		assert.NoError(t, err)
+	})
+	for _, tc := range []struct {
+		name     string
+		features []settings.Feature
+	}{
+		{name: "ProvenInference", features: provenInference},
+		// Proven Inference switches on Deterministic Finality too, so it permits V9 scripts by itself.
+		{name: "ProvenInferenceWithoutDeterministicFinality", features: provenInferenceAlone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			to, info := createEnv(t, tc.features...)
+			_, err := to.tc.checkSetScriptWithProofs(createSetScriptWithProofs(t, scriptV10), info)
+			assert.NoError(t, err)
+			_, err = to.tc.checkSetScriptWithProofs(createSetScriptWithProofs(t, scriptV9), info)
+			assert.NoError(t, err)
+		})
+	}
+}
+
 func TestCheckSetScriptWithProofsCheckScriptComplexity(t *testing.T) {
 	tests := []struct {
 		estimationStub            ride.TreeEstimation
@@ -1132,13 +1209,13 @@ func TestCheckSetScriptWithProofsCheckScriptComplexity(t *testing.T) {
 			reducedVerifierComplexity: false,
 			valid:                     false,
 		},
-		// libVersion 6
+		// libVersion 6, 7, 8, 9, 10
 		{
 			estimationStub: ride.TreeEstimation{
 				Estimation: MaxCallableScriptComplexityV6 - 1,
 				Verifier:   MaxVerifierScriptComplexity - 1,
 			},
-			libVersions:               []ast.LibraryVersion{ast.LibV6},
+			libVersions:               []ast.LibraryVersion{ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9, ast.LibV10},
 			isDapp:                    true,
 			reducedVerifierComplexity: false,
 			valid:                     true,
@@ -1148,7 +1225,7 @@ func TestCheckSetScriptWithProofsCheckScriptComplexity(t *testing.T) {
 				Estimation: MaxCallableScriptComplexityV6,
 				Verifier:   MaxVerifierScriptComplexity,
 			},
-			libVersions:               []ast.LibraryVersion{ast.LibV6},
+			libVersions:               []ast.LibraryVersion{ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9, ast.LibV10},
 			isDapp:                    true,
 			reducedVerifierComplexity: false,
 			valid:                     true,
@@ -1158,7 +1235,7 @@ func TestCheckSetScriptWithProofsCheckScriptComplexity(t *testing.T) {
 				Estimation: MaxCallableScriptComplexityV6 + 1,
 				Verifier:   MaxVerifierScriptComplexity,
 			},
-			libVersions:               []ast.LibraryVersion{ast.LibV6},
+			libVersions:               []ast.LibraryVersion{ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9, ast.LibV10},
 			isDapp:                    true,
 			reducedVerifierComplexity: false,
 			valid:                     false,
@@ -1168,18 +1245,20 @@ func TestCheckSetScriptWithProofsCheckScriptComplexity(t *testing.T) {
 				Estimation: MaxCallableScriptComplexityV6,
 				Verifier:   MaxVerifierScriptComplexity + 1,
 			},
-			libVersions:               []ast.LibraryVersion{ast.LibV6},
+			libVersions:               []ast.LibraryVersion{ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9, ast.LibV10},
 			isDapp:                    true,
 			reducedVerifierComplexity: false,
 			valid:                     false,
 		},
-		// libVersion 3, 4, 5, 6 - reduced script complexity
+		// libVersion 3 to 10 - reduced script complexity
 		{
 			estimationStub: ride.TreeEstimation{
 				Estimation: MaxCallableScriptComplexityV34,
 				Verifier:   MaxVerifierScriptComplexityReduced - 1,
 			},
-			libVersions:               []ast.LibraryVersion{ast.LibV3, ast.LibV4, ast.LibV5, ast.LibV6},
+			libVersions: []ast.LibraryVersion{
+				ast.LibV3, ast.LibV4, ast.LibV5, ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9, ast.LibV10,
+			},
 			isDapp:                    true,
 			reducedVerifierComplexity: true,
 			valid:                     true,
@@ -1189,7 +1268,9 @@ func TestCheckSetScriptWithProofsCheckScriptComplexity(t *testing.T) {
 				Estimation: MaxCallableScriptComplexityV34,
 				Verifier:   MaxVerifierScriptComplexityReduced,
 			},
-			libVersions:               []ast.LibraryVersion{ast.LibV3, ast.LibV4, ast.LibV5, ast.LibV6},
+			libVersions: []ast.LibraryVersion{
+				ast.LibV3, ast.LibV4, ast.LibV5, ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9, ast.LibV10,
+			},
 			isDapp:                    true,
 			reducedVerifierComplexity: true,
 			valid:                     true,
@@ -1199,12 +1280,39 @@ func TestCheckSetScriptWithProofsCheckScriptComplexity(t *testing.T) {
 				Estimation: MaxCallableScriptComplexityV34,
 				Verifier:   MaxVerifierScriptComplexityReduced + 1,
 			},
-			libVersions:               []ast.LibraryVersion{ast.LibV3, ast.LibV4, ast.LibV5, ast.LibV6},
+			libVersions: []ast.LibraryVersion{
+				ast.LibV3, ast.LibV4, ast.LibV5, ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9, ast.LibV10,
+			},
 			isDapp:                    true,
 			reducedVerifierComplexity: true,
 			valid:                     false,
 		},
-		// not DApp
+		// libVersion 3 to 10 - not DApp
+		{
+			estimationStub: ride.TreeEstimation{
+				Estimation: MaxCallableScriptComplexityV6 + 1,
+				Verifier:   MaxVerifierScriptComplexity,
+			},
+			libVersions: []ast.LibraryVersion{
+				ast.LibV3, ast.LibV4, ast.LibV5, ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9, ast.LibV10,
+			},
+			isDapp:                    false,
+			reducedVerifierComplexity: false,
+			valid:                     true,
+		},
+		{
+			estimationStub: ride.TreeEstimation{
+				Estimation: MaxCallableScriptComplexityV6,
+				Verifier:   MaxVerifierScriptComplexity + 1,
+			},
+			libVersions: []ast.LibraryVersion{
+				ast.LibV3, ast.LibV4, ast.LibV5, ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9, ast.LibV10,
+			},
+			isDapp:                    false,
+			reducedVerifierComplexity: false,
+			valid:                     false,
+		},
+		// libVersion 1, 2 - not DApp
 		{
 			estimationStub: ride.TreeEstimation{
 				Estimation: MaxCallableScriptComplexityV6,
@@ -1241,7 +1349,7 @@ func TestCheckSetScriptWithProofsCheckScriptComplexity(t *testing.T) {
 				Estimation: MaxCallableScriptComplexityV34,
 				Verifier:   MaxVerifierScriptComplexity,
 			},
-			libVersions:               []ast.LibraryVersion{128},
+			libVersions:               []ast.LibraryVersion{ast.LibV10 + 1, 128},
 			isDapp:                    true,
 			reducedVerifierComplexity: false,
 			valid:                     false,
@@ -1559,8 +1667,73 @@ func TestCheckInvokeExpressionWithProofs(t *testing.T) {
 	tx := createInvokeExpressionWithProofs(t, make([]byte, 1), proto.OptionalAsset{}, 1)
 
 	// Check activation.
-	_, err := to.tc.checkInvokeScriptWithProofs(tx, info)
-	assert.Error(t, err, "checkInvokeExpressionWithProofs did not fail prior to feature InvokeExpression activation")
+	_, err := to.tc.checkInvokeExpressionWithProofs(tx, info)
+	assert.EqualError(t, err, fmt.Sprintf("can not use InvokeExpression before feature (%d) activation",
+		settings.InvokeExpression))
+}
+
+// TestCheckInvokeExpressionWithProofsRideV10 follows Scala InvokeExpressionTest "Ride V10 expressions require
+// Ride V10 activation": an expression of library version 10 and above needs feature Proven Inference, while older
+// expressions are checked against no Ride feature at all.
+func TestCheckInvokeExpressionWithProofsRideV10(t *testing.T) {
+	const fee = invokeFeeInFeeUnits * FeeUnit
+	compile := func(t *testing.T, version ast.LibraryVersion) []byte {
+		src := fmt.Sprintf(`
+			{-# STDLIB_VERSION %d #-}
+			{-# CONTENT_TYPE EXPRESSION #-}
+			{-# SCRIPT_TYPE ACCOUNT #-}
+			true`, version)
+		scriptBytes, compileErrs := compiler.Compile(src, false, true)
+		require.NoError(t, errors.Join(compileErrs...))
+		return scriptBytes
+	}
+	rideV10Error := "ProvenInference feature must be activated for scripts version 10"
+	for _, test := range []struct {
+		name     string
+		features []settings.Feature
+		version  ast.LibraryVersion
+		err      string
+	}{
+		{name: "V10 without ProvenInference", features: []settings.Feature{settings.InvokeExpression},
+			version: ast.LibV10, err: rideV10Error},
+		{name: "V10 with DeterministicFinality only",
+			features: []settings.Feature{settings.InvokeExpression, settings.DeterministicFinality},
+			version:  ast.LibV10, err: rideV10Error},
+		{name: "V6 without RideV6 and ProvenInference", features: []settings.Feature{settings.InvokeExpression},
+			version: ast.LibV6},
+		{name: "V9 without DeterministicFinality", features: []settings.Feature{settings.InvokeExpression},
+			version: ast.LibV9},
+		{name: "V10 with ProvenInference", features: []settings.Feature{settings.InvokeExpression, settings.ProvenInference},
+			version: ast.LibV10},
+		{name: "V6 with ProvenInference", features: []settings.Feature{settings.InvokeExpression, settings.ProvenInference},
+			version: ast.LibV6},
+		{name: "V10 without InvokeExpression", features: []settings.Feature{settings.ProvenInference},
+			version: ast.LibV10,
+			err:     fmt.Sprintf("can not use InvokeExpression before feature (%d) activation", settings.InvokeExpression)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			info := defaultCheckerInfo()
+			to := createCheckerTestObjects(t, info)
+			for _, f := range test.features {
+				to.stor.activateAnyFeature(t, f)
+			}
+			tx := createInvokeExpressionWithProofs(t, compile(t, test.version), proto.OptionalAsset{}, fee)
+			_, err := to.tc.checkInvokeExpressionWithProofs(tx, info)
+			if test.err != "" {
+				assert.EqualError(t, err, test.err)
+				return
+			}
+			assert.NoError(t, err)
+		})
+	}
+	t.Run("unparsable expression", func(t *testing.T) {
+		info := defaultCheckerInfo()
+		to := createCheckerTestObjects(t, info)
+		to.stor.activateAnyFeature(t, settings.InvokeExpression)
+		tx := createInvokeExpressionWithProofs(t, []byte{0xff, 0x01}, proto.OptionalAsset{}, fee)
+		_, err := to.tc.checkInvokeExpressionWithProofs(tx, info)
+		assert.ErrorContains(t, err, "failed to parse invoke expression")
+	})
 }
 
 func TestScriptActivation(t *testing.T) {
@@ -1575,6 +1748,9 @@ func TestScriptActivation(t *testing.T) {
 	uptoDeterministicFinality := []settings.Feature{settings.Ride4DApps, settings.BlockV5, settings.RideV5,
 		settings.RideV6, settings.BlockRewardDistribution, settings.LightNode, settings.BoostBlockReward,
 		settings.DeterministicFinality}
+	uptoProvenInference := []settings.Feature{settings.Ride4DApps, settings.BlockV5, settings.RideV5,
+		settings.RideV6, settings.BlockRewardDistribution, settings.LightNode, settings.BoostBlockReward,
+		settings.DeterministicFinality, settings.ProvenInference}
 	tests := []struct {
 		libVersion ast.LibraryVersion
 		active     []settings.Feature
@@ -1589,6 +1765,7 @@ func TestScriptActivation(t *testing.T) {
 		{libVersion: ast.LibV7, active: nil, valid: false},
 		{libVersion: ast.LibV8, active: nil, valid: false},
 		{libVersion: ast.LibV9, active: nil, valid: false},
+		{libVersion: ast.LibV10, active: nil, valid: false},
 
 		{libVersion: ast.LibV1, active: uptoRide4DApps, valid: true},
 		{libVersion: ast.LibV2, active: uptoRide4DApps, valid: true},
@@ -1599,6 +1776,7 @@ func TestScriptActivation(t *testing.T) {
 		{libVersion: ast.LibV7, active: uptoRide4DApps, valid: false},
 		{libVersion: ast.LibV8, active: uptoRide4DApps, valid: false},
 		{libVersion: ast.LibV9, active: uptoRide4DApps, valid: false},
+		{libVersion: ast.LibV10, active: uptoRide4DApps, valid: false},
 
 		{libVersion: ast.LibV1, active: uptoBlockV5, valid: true},
 		{libVersion: ast.LibV2, active: uptoBlockV5, valid: true},
@@ -1609,6 +1787,7 @@ func TestScriptActivation(t *testing.T) {
 		{libVersion: ast.LibV7, active: uptoBlockV5, valid: false},
 		{libVersion: ast.LibV8, active: uptoBlockV5, valid: false},
 		{libVersion: ast.LibV9, active: uptoBlockV5, valid: false},
+		{libVersion: ast.LibV10, active: uptoBlockV5, valid: false},
 
 		{libVersion: ast.LibV1, active: uptoRideV5, valid: true},
 		{libVersion: ast.LibV2, active: uptoRideV5, valid: true},
@@ -1619,6 +1798,7 @@ func TestScriptActivation(t *testing.T) {
 		{libVersion: ast.LibV7, active: uptoRideV5, valid: false},
 		{libVersion: ast.LibV8, active: uptoRideV5, valid: false},
 		{libVersion: ast.LibV9, active: uptoRideV5, valid: false},
+		{libVersion: ast.LibV10, active: uptoRideV5, valid: false},
 
 		{libVersion: ast.LibV1, active: uptoRideV6, valid: true},
 		{libVersion: ast.LibV2, active: uptoRideV6, valid: true},
@@ -1629,6 +1809,7 @@ func TestScriptActivation(t *testing.T) {
 		{libVersion: ast.LibV7, active: uptoRideV6, valid: false},
 		{libVersion: ast.LibV8, active: uptoRideV6, valid: false},
 		{libVersion: ast.LibV9, active: uptoRideV6, valid: false},
+		{libVersion: ast.LibV10, active: uptoRideV6, valid: false},
 
 		{libVersion: ast.LibV1, active: uptoBlockRewardDistribution, valid: true},
 		{libVersion: ast.LibV2, active: uptoBlockRewardDistribution, valid: true},
@@ -1639,6 +1820,7 @@ func TestScriptActivation(t *testing.T) {
 		{libVersion: ast.LibV7, active: uptoBlockRewardDistribution, valid: true},
 		{libVersion: ast.LibV8, active: uptoBlockRewardDistribution, valid: false},
 		{libVersion: ast.LibV9, active: uptoBlockRewardDistribution, valid: false},
+		{libVersion: ast.LibV10, active: uptoBlockRewardDistribution, valid: false},
 
 		{libVersion: ast.LibV1, active: uptoLightNode, valid: false},
 		{libVersion: ast.LibV2, active: uptoLightNode, valid: false},
@@ -1649,6 +1831,7 @@ func TestScriptActivation(t *testing.T) {
 		{libVersion: ast.LibV7, active: uptoLightNode, valid: true},
 		{libVersion: ast.LibV8, active: uptoLightNode, valid: true},
 		{libVersion: ast.LibV9, active: uptoLightNode, valid: false},
+		{libVersion: ast.LibV10, active: uptoLightNode, valid: false},
 
 		{libVersion: ast.LibV1, active: uptoDeterministicFinality, valid: false},
 		{libVersion: ast.LibV2, active: uptoDeterministicFinality, valid: false},
@@ -1659,6 +1842,18 @@ func TestScriptActivation(t *testing.T) {
 		{libVersion: ast.LibV7, active: uptoDeterministicFinality, valid: true},
 		{libVersion: ast.LibV8, active: uptoDeterministicFinality, valid: true},
 		{libVersion: ast.LibV9, active: uptoDeterministicFinality, valid: true},
+		{libVersion: ast.LibV10, active: uptoDeterministicFinality, valid: false},
+
+		{libVersion: ast.LibV1, active: uptoProvenInference, valid: false},
+		{libVersion: ast.LibV2, active: uptoProvenInference, valid: false},
+		{libVersion: ast.LibV3, active: uptoProvenInference, valid: false},
+		{libVersion: ast.LibV4, active: uptoProvenInference, valid: true},
+		{libVersion: ast.LibV5, active: uptoProvenInference, valid: true},
+		{libVersion: ast.LibV6, active: uptoProvenInference, valid: true},
+		{libVersion: ast.LibV7, active: uptoProvenInference, valid: true},
+		{libVersion: ast.LibV8, active: uptoProvenInference, valid: true},
+		{libVersion: ast.LibV9, active: uptoProvenInference, valid: true},
+		{libVersion: ast.LibV10, active: uptoProvenInference, valid: true},
 	}
 	for i, test := range tests {
 		mfs := NewMockFeaturesState(t)
@@ -1955,6 +2150,140 @@ func TestCheckCommitToGenerationWithProofs(t *testing.T) {
 	}
 }
 
+// createCommitToGenerationCheckerObjects prepares the checker for commitments to the period starting at 10_002
+// by testGlobal.senderInfo and testGlobal.recipientInfo, with DeterministicFinality and the given features activated
+// at the given height.
+func createCommitToGenerationCheckerObjects(
+	t *testing.T, activationHeight proto.Height, features ...settings.Feature,
+) (*checkerTestObjects, *checkerInfo) {
+	info := defaultCheckerInfo() // MainNet settings with 10_000 blocks generation period.
+	to := createCheckerTestObjects(t, info)
+	to.stor.activateSponsorship(t)
+	to.stor.activateFeature(t, int16(settings.SmallerMinimalGeneratingBalance))
+	to.stor.activateFeature(t, int16(settings.DeterministicFinality))
+	for _, f := range features {
+		r := &activatedFeaturesRecord{activationHeight: activationHeight}
+		require.NoError(t, to.stor.entities.features.activateFeature(int16(f), r, blockID0))
+	}
+	to.stor.flush(t)
+	for _, acc := range []*testWavesAddrData{testGlobal.senderInfo, testGlobal.recipientInfo} {
+		to.stor.setWavesBalance(t, acc.addr, balanceProfile{Balance: 1_100_10000000}, info.blockID)
+	}
+	to.stor.addBlocks(t, 10_002)
+	return to, info
+}
+
+// TestCheckCommitToGenerationWithProofs_SenderBoundPoP mirrors the "Proof of possession" cases of Scala's
+// CommitToGenerationTransactionDiffTest.
+func TestCheckCommitToGenerationWithProofs_SenderBoundPoP(t *testing.T) {
+	const start = 10_002
+	sender := testGlobal.senderInfo
+	other := testGlobal.recipientInfo // Another account resubmits the sender's BLS key and proof as its own.
+	for _, test := range []struct {
+		name     string
+		features []settings.Feature
+		bound    bool // Whether the Finality Improvements rules are on.
+	}{
+		{name: "DeterministicFinality alone", features: nil, bound: false},
+		{name: "ProvenInference", features: []settings.Feature{settings.ProvenInference}, bound: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			to, info := createCommitToGenerationCheckerObjects(t, 1, test.features...)
+			info.blockchainHeight = 1_234
+			check := func(t *testing.T, tx *proto.CommitToGenerationWithProofs, valid bool) {
+				_, err := to.tc.checkCommitToGenerationWithProofs(tx, info)
+				if valid {
+					assert.NoError(t, err)
+				} else {
+					assert.EqualError(t, err, "invalid commitment signature")
+				}
+			}
+			t.Run("unbound", func(t *testing.T) {
+				check(t, createCommitToGenerationWithProofsBy(t, sender, start, nil), !test.bound)
+			})
+			t.Run("bound", func(t *testing.T) {
+				check(t, createCommitToGenerationWithProofsBy(t, sender, start, &sender.pk), test.bound)
+			})
+			t.Run("copied unbound", func(t *testing.T) {
+				// An unbound proof is the same for any sender, so it can be copied before the rules.
+				check(t, createCommitToGenerationWithProofsBy(t, other, start, nil), !test.bound)
+			})
+			t.Run("copied bound", func(t *testing.T) {
+				check(t, createCommitToGenerationWithProofsBy(t, other, start, &sender.pk), false)
+			})
+		})
+	}
+}
+
+func TestCheckCommitToGenerationWithProofs_SenderBoundPoPAtActivationHeight(t *testing.T) {
+	const (
+		start            = 10_002
+		activationHeight = 5_000
+	)
+	sender := testGlobal.senderInfo
+	to, info := createCommitToGenerationCheckerObjects(t, activationHeight, settings.ProvenInference)
+	unbound := createCommitToGenerationWithProofsBy(t, sender, start, nil)
+	bound := createCommitToGenerationWithProofsBy(t, sender, start, &sender.pk)
+
+	info.blockchainHeight = activationHeight - 2 // The transaction is in the block at activationHeight - 1.
+	_, err := to.tc.checkCommitToGenerationWithProofs(unbound, info)
+	assert.NoError(t, err)
+	_, err = to.tc.checkCommitToGenerationWithProofs(bound, info)
+	assert.EqualError(t, err, "invalid commitment signature")
+
+	info.blockchainHeight = activationHeight - 1 // The transaction is in the block at activationHeight.
+	_, err = to.tc.checkCommitToGenerationWithProofs(unbound, info)
+	assert.EqualError(t, err, "invalid commitment signature")
+	_, err = to.tc.checkCommitToGenerationWithProofs(bound, info)
+	assert.NoError(t, err)
+}
+
+func TestCheckCommitToGenerationWithProofs_InvalidCommitmentSignature(t *testing.T) {
+	const start = 10_002
+	sender := testGlobal.senderInfo
+	otherBLSSK, err := bls.GenerateSecretKey([]byte("OTHER_ENDORSER"))
+	require.NoError(t, err)
+	otherBLSPK, err := otherBLSSK.PublicKey()
+	require.NoError(t, err)
+	brokenBLSPK := testGlobal.endorserPK
+	brokenBLSPK[0] = 0xFF
+	withEndorser := func(pk bls.PublicKey) txOption[*proto.CommitToGenerationWithProofs] {
+		return func(tx *proto.CommitToGenerationWithProofs) *proto.CommitToGenerationWithProofs {
+			tx.EndorserPublicKey = pk
+			return tx
+		}
+	}
+	for _, test := range []struct {
+		name string
+		tx   *proto.CommitToGenerationWithProofs
+		err  string
+	}{
+		{name: "proof for another period",
+			tx: createCommitToGenerationWithProofsBy(t, sender, start, nil,
+				func(tx *proto.CommitToGenerationWithProofs) *proto.CommitToGenerationWithProofs {
+					_, tx.CommitmentSignature, err = bls.ProvePoP(testGlobal.endorserSK, testGlobal.endorserPK,
+						start+10_000, nil)
+					require.NoError(t, err)
+					return tx
+				}),
+			err: "invalid commitment signature"},
+		{name: "proof by another BLS key",
+			tx:  createCommitToGenerationWithProofsBy(t, sender, start, nil, withEndorser(otherBLSPK)),
+			err: "invalid commitment signature"},
+		{name: "invalid endorser public key",
+			tx: createCommitToGenerationWithProofsBy(t, sender, start, nil, withEndorser(brokenBLSPK)),
+			err: "invalid endorser public key: failed to verify PoP, invalid public key: " +
+				"failed to get CIRCL public key: incorrect encoding"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			to, info := createCommitToGenerationCheckerObjects(t, 1)
+			info.blockchainHeight = 1_234
+			_, cErr := to.tc.checkCommitToGenerationWithProofs(test.tx, info)
+			assert.EqualError(t, cErr, test.err)
+		})
+	}
+}
+
 func TestCheckCommitToGenerationWithProofs_SecondCommitmentAttempt(t *testing.T) {
 	info := defaultCheckerInfo() // MainNet settings with 10_000 blocks generation period.
 	to := createCheckerTestObjects(t, info)
@@ -2023,6 +2352,102 @@ func TestCheckCommitToGenerationWithProofs_InsufficientGenerationBalance(t *test
 			assert.EqualError(t, err, test.err)
 		})
 	}
+}
+
+// TestCheckCommitToGenerationWithProofs_BalanceChangedInWindow checks that the deposit and the fee are subtracted only
+// from the current effective balance, while the minimal balance in the generating balance window is taken as is.
+// The minimal generating balance is 1000 WAVES, the deposit is 100 WAVES and the fee is 0.1 WAVES.
+func TestCheckCommitToGenerationWithProofs_BalanceChangedInWindow(t *testing.T) {
+	const waves = 1_00000000
+	for i, test := range []struct {
+		window balanceProfile // Balance at the beginning of the generating balance window.
+		now    balanceProfile // Balance set in the last block, the current balance.
+		err    string
+	}{
+		{ // Balance in the window is less than the minimum, the current balance is enough.
+			window: balanceProfile{Balance: 900 * waves}, now: balanceProfile{Balance: 5000 * waves},
+			err: "insufficient generating balance on account \"3P3p1SmQq78f1wf8mzUBr5BYWfxcwQJ4Fcz\": " +
+				"have 90000000000, need at least 100000000000",
+		},
+		{ // Steady balance, not enough to pay the deposit and the fee.
+			window: balanceProfile{Balance: 1050 * waves}, now: balanceProfile{Balance: 1050 * waves},
+			err: "insufficient generating balance on account \"3P3p1SmQq78f1wf8mzUBr5BYWfxcwQJ4Fcz\": " +
+				"have 94990000000, need at least 100000000000",
+		},
+		{ // Balance in the window is enough, the current balance pays the deposit and the fee.
+			window: balanceProfile{Balance: 1050 * waves}, now: balanceProfile{Balance: 5000 * waves},
+		},
+		{ // Balance in the window is enough to pay the deposit and the fee.
+			window: balanceProfile{Balance: 1101 * waves}, now: balanceProfile{Balance: 5000 * waves},
+		},
+		{ // Steady balance, exactly the minimum is left after the deposit and the fee.
+			window: balanceProfile{Balance: 1100_10000000}, now: balanceProfile{Balance: 1100_10000000},
+		},
+		{ // Current balance is reduced by an earlier deposit.
+			window: balanceProfile{Balance: 1050 * waves},
+			now:    balanceProfile{Balance: 5000 * waves, Deposit: 3950 * waves},
+			err: "insufficient generating balance on account \"3P3p1SmQq78f1wf8mzUBr5BYWfxcwQJ4Fcz\": " +
+				"have 94990000000, need at least 100000000000",
+		},
+		{ // Current balance is increased by a lease.
+			window: balanceProfile{Balance: 1050 * waves}, now: balanceProfile{Balance: 1050 * waves, LeaseIn: 3950 * waves},
+		},
+		{ // Current balance is reduced by a lease.
+			window: balanceProfile{Balance: 1050 * waves},
+			now:    balanceProfile{Balance: 5000 * waves, LeaseOut: 3950 * waves},
+			err: "insufficient generating balance on account \"3P3p1SmQq78f1wf8mzUBr5BYWfxcwQJ4Fcz\": " +
+				"have 94990000000, need at least 100000000000",
+		},
+		{ // Current balance is inconsistent, the lease out exceeds the balance.
+			window: balanceProfile{Balance: 1050 * waves},
+			now:    balanceProfile{Balance: 5000 * waves, LeaseOut: 5001 * waves},
+			err: "failed to get sender's current effective balance: invalid effective balance value: " +
+				"conversion issue: -100000000 (int64) is less than 0 (uint64): minimum value for this type exceeded",
+		},
+	} {
+		t.Run(fmt.Sprintf("case %d", i+1), func(t *testing.T) {
+			info := defaultCheckerInfo() // MainNet settings with 10_000 blocks generation period.
+			to := createCheckerTestObjects(t, info)
+			to.stor.activateSponsorship(t)
+			to.stor.activateFeature(t, int16(settings.DeterministicFinality))
+			to.stor.activateFeature(t, int16(settings.SmallerMinimalGeneratingBalance))
+			to.stor.setWavesBalance(t, testGlobal.senderInfo.addr, test.window, info.blockID)
+			to.stor.addBlocks(t, 9_999)
+			to.stor.addBlockAndDo(t, genRandBlockIDs(t, 1)[0], func(id proto.BlockID) {
+				to.stor.setWavesBalance(t, testGlobal.senderInfo.addr, test.now, id)
+			})
+			info.blockchainHeight = 10_000
+			tx := createCommitToGenerationWithProofs(t, 10_002)
+			_, err := to.tc.checkCommitToGenerationWithProofs(tx, info)
+			if test.err == "" {
+				assert.NoError(t, err)
+			} else {
+				assert.EqualError(t, err, test.err)
+			}
+		})
+	}
+}
+
+func TestCheckCommitToGenerationWithProofs_ChallengedAddress(t *testing.T) {
+	const waves = 1_00000000
+	info := defaultCheckerInfo() // MainNet settings with 10_000 blocks generation period.
+	to := createCheckerTestObjects(t, info)
+	to.stor.activateSponsorship(t)
+	to.stor.activateFeature(t, int16(settings.DeterministicFinality))
+	to.stor.activateFeature(t, int16(settings.SmallerMinimalGeneratingBalance))
+	to.stor.setWavesBalance(t, testGlobal.senderInfo.addr, balanceProfile{Balance: 5000 * waves}, info.blockID)
+	to.stor.addBlocks(t, 9_999)
+	to.stor.addBlockAndDo(t, genRandBlockIDs(t, 1)[0], func(id proto.BlockID) {
+		to.stor.setWavesBalance(t, testGlobal.senderInfo.addr, balanceProfile{Balance: 10_000 * waves}, id)
+		err := to.stor.entities.balances.storeChallenge(testGlobal.recipientInfo.addr.ID(),
+			testGlobal.senderInfo.addr.ID(), 10_000, id)
+		require.NoError(t, err)
+	})
+	info.blockchainHeight = 10_000
+	tx := createCommitToGenerationWithProofs(t, 10_002)
+	_, err := to.tc.checkCommitToGenerationWithProofs(tx, info)
+	assert.EqualError(t, err, "insufficient generating balance on account \"3P3p1SmQq78f1wf8mzUBr5BYWfxcwQJ4Fcz\": "+
+		"have 0, need at least 100000000000")
 }
 
 func TestCheckEthereumOrderSignatureSizeGate(t *testing.T) {

@@ -31,6 +31,8 @@ func newTreeEstimatorV4(tree *ast.Tree) (*treeEstimatorV4, error) {
 		r.scope = newEstimationScopeV3(CatalogueV8)
 	case ast.LibV9:
 		r.scope = newEstimationScopeV3(CatalogueV9)
+	case ast.LibV10:
+		r.scope = newEstimationScopeV3(CatalogueV10)
 	default:
 		return nil, errors.Errorf("unsupported library version %d", tree.LibVersion)
 	}

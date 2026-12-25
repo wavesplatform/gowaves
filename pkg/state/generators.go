@@ -22,6 +22,7 @@ var ErrNoGeneratorsSet = errors.New("no generators set found")
 
 type generationBalanceManager interface {
 	newestGeneratingBalance(proto.AddressID, proto.Height) (uint64, error)
+	newestGeneratingBalancesAt(proto.Height) (generatingBalanceGetter, error)
 	resetDeposit(addr proto.AddressID, nextBlockID proto.BlockID) (uint64, uint64, error)
 }
 
@@ -320,7 +321,7 @@ func (g *generatorsStorage) initialize(
 		// Here we are crossing the edge of generation period, new commitments and previous generator set with a
 		// different generation period start. First of all, we should punish conflicting endorsements for the last
 		// block of previous generation period, and then create a new generator set.
-		if pErr := g.punish(pg, blockHeight, blockID); pErr != nil {
+		if pErr := g.punish(pg, blockchainHeight, blockID); pErr != nil {
 			return fmt.Errorf("failed to punish conflicting endorsements of height %d: %w", blockchainHeight, pErr)
 		}
 		return g.initializeNewGeneratorsSetFromCommitments(cms, periodStart, threshold, genPK, blockHeight,
@@ -343,14 +344,18 @@ func (g *generatorsStorage) initializeNewGeneratorsSetFromCommitments(
 	if g.calculateHashes {
 		generatorsBalancesLSHRecord = newGeneratorsBalancesRecordForStateHashes(len(commitments))
 	}
+	// The initialization happens at the very beginning of the block, so the generation balances are queried at
+	// the height of the last applied block (blockchainHeight).
+	generatingBalanceOf, err := g.balances.newestGeneratingBalancesAt(blockchainHeight)
+	if err != nil {
+		return fmt.Errorf("failed to get balances of generators: %w", err)
+	}
 	for i, cm := range commitments {
 		a, aErr := proto.NewAddressFromPublicKey(g.settings.AddressSchemeCharacter, cm.GeneratorPK)
 		if aErr != nil {
 			return fmt.Errorf("failed to derive address from generator public key at index %d: %w", i, aErr)
 		}
-		// The initialization happens at the very beginning of the block, so the generation balance is queried at
-		// the height of the last applied block (blockchainHeight).
-		b, bErr := g.balances.newestGeneratingBalance(a.ID(), blockchainHeight)
+		b, bErr := generatingBalanceOf(a.ID())
 		if bErr != nil {
 			return fmt.Errorf("failed to get balance for generator at index %d by address '%s': %w",
 				i, a.String(), bErr)
@@ -419,6 +424,12 @@ func (g *generatorsStorage) copyGeneratorsSetAndUpdateBalances(
 	if g.calculateHashes {
 		generatorsBalancesLSHRecord = newGeneratorsBalancesRecordForStateHashes(len(pg.Generators))
 	}
+	// The initialization happens at the very beginning of the block, so the generation balances are queried at
+	// the height of the last applied block (blockchainHeight).
+	generatingBalanceOf, err := g.balances.newestGeneratingBalancesAt(blockchainHeight)
+	if err != nil {
+		return fmt.Errorf("failed to get balances of generators: %w", err)
+	}
 	for i, gen := range pg.Generators {
 		ng := generator{
 			Balance:   0,
@@ -426,9 +437,7 @@ func (g *generatorsStorage) copyGeneratorsSetAndUpdateBalances(
 			AddressID: gen.AddressID,
 		}
 		if gen.BanHeight == 0 { // The generator is not banned, query the balance.
-			// The initialization happens at the very beginning of the block, so the generation balance is
-			// queried at the height of the last applied block (blockchainHeight).
-			bal, bErr := g.balances.newestGeneratingBalance(gen.AddressID, blockchainHeight)
+			bal, bErr := generatingBalanceOf(gen.AddressID)
 			if bErr != nil {
 				return fmt.Errorf("failed to get balance for generator at index %d: %w", i, bErr)
 			}

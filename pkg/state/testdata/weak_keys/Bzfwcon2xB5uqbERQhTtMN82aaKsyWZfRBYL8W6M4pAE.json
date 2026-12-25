@@ -1,0 +1,17 @@
+{
+  "type": 13,
+  "id": "Bzfwcon2xB5uqbERQhTtMN82aaKsyWZfRBYL8W6M4pAE",
+  "fee": 1000000,
+  "feeAssetId": null,
+  "timestamp": 1537992398819,
+  "version": 1,
+  "sender": "3P89Gonteikxhpup4ExAf5SaQyHVzeQqvNg",
+  "senderPublicKey": "4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM",
+  "proofs": [
+    "5jpwaJnERa8Gr1ChgrNYnmxm2EtZ4KHC5bW1ZLL7LCY1bUV9gFWFAGjpJaPDCawmFzguqGBgYDyeocpEsKWeYDM1"
+  ],
+  "script": "base64:AQkAAfQAAAADCAUAAAACdHgAAAAJYm9keUJ5dGVzCQABkQAAAAIIBQAAAAJ0eAAAAAZwcm9vZnMAAAAAAAAAAAABAAAAIJCWiNsyagiZio80TlMvhx+LNSWy+s3wvE/jALCRCi1e2ccqiA==",
+  "chainId": 87,
+  "height": 1190238,
+  "spentComplexity": 0
+}

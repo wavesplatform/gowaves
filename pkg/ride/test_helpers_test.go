@@ -146,6 +146,7 @@ type testEnv struct {
 	tokens      map[proto.WavesAddress]map[crypto.Digest]uint64
 	leasings    map[crypto.Digest]*proto.LeaseInfo
 	scripts     map[proto.WavesAddress]proto.Script
+	boost       func(id proto.AddressID, balance uint64, changed types.ChangedDataEntryGetter) (uint64, error)
 	notFoundErr error
 }
 
@@ -277,6 +278,13 @@ func newTestEnv(t *testing.T) *testEnv {
 				return profile, nil
 			}
 			return nil, errors.Errorf("no balance profile for address '%s'", addr.String())
+		}).Maybe()
+	r.ms.EXPECT().BoostNewestGeneratingBalance(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+		func(id proto.AddressID, balance uint64, changed types.ChangedDataEntryGetter) (uint64, error) {
+			if r.boost == nil {
+				return balance, nil
+			}
+			return r.boost(id, balance, changed)
 		}).Maybe()
 	r.ms.EXPECT().NewestFullWavesBalance(mock.Anything).RunAndReturn(
 		func(account proto.Recipient) (*proto.FullWavesBalance, error) {

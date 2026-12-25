@@ -19,6 +19,7 @@ import (
 	"github.com/wavesplatform/gowaves/pkg/logging"
 	"github.com/wavesplatform/gowaves/pkg/proto"
 	"github.com/wavesplatform/gowaves/pkg/settings"
+	"github.com/wavesplatform/gowaves/pkg/types"
 	"github.com/wavesplatform/gowaves/pkg/util/common"
 )
 
@@ -261,12 +262,15 @@ type balances struct {
 
 	calculateHashes bool
 	sets            *settings.BlockchainSettings
+
+	workBoost *workBoost // Boosts generating balances by the recorded work.
 }
 
 func newBalances(
 	db keyvalue.IterableKeyVal,
 	hs *historyStorage,
 	assets assetInfoGetter,
+	boost *workBoost,
 	sets *settings.BlockchainSettings,
 	calcHashes bool,
 ) (*balances, error) {
@@ -280,6 +284,7 @@ func newBalances(
 		assets:            assets,
 		calculateHashes:   calcHashes,
 		sets:              sets,
+		workBoost:         boost,
 		emptyHash:         emptyHash,
 		wavesHashesState:  make(map[proto.BlockID]*stateForHashes),
 		wavesHashes:       make(map[proto.BlockID]crypto.Digest),
@@ -632,6 +637,8 @@ func minEffectiveBalanceInRangeCommon(records [][]byte) (uint64, error) {
 	return minBalance, nil
 }
 
+// generatingBalance returns the generating balance at the given height according to the flushed state, including
+// the boost by the work recorded in the registry (feature ProvenInference).
 func (s *balances) generatingBalance(addr proto.AddressID, height proto.Height) (uint64, error) {
 	startHeight, endHeight := s.sets.RangeForGeneratingBalanceByHeight(height)
 	gb, err := s.minEffectiveBalanceInRange(addr, startHeight, endHeight)
@@ -639,10 +646,47 @@ func (s *balances) generatingBalance(addr proto.AddressID, height proto.Height) 
 		return 0, errors.Wrapf(err, "failed to get min effective balance with startHeight %d and endHeight %d",
 			startHeight, endHeight)
 	}
-	return gb, nil
+	work, err := s.workBoost.workAt(height)
+	if err != nil {
+		return 0, errors.Wrapf(err, "failed to get work at height %d", height)
+	}
+	return work.boost(addr, gb)
 }
 
+// newestGeneratingBalance does the same as generatingBalance, but takes into account the not yet flushed changes.
+// To get balances of many accounts at the same height use newestGeneratingBalancesAt.
 func (s *balances) newestGeneratingBalance(addr proto.AddressID, height proto.Height) (uint64, error) {
+	generatingBalanceOf, err := s.newestGeneratingBalancesAt(height)
+	if err != nil {
+		return 0, err
+	}
+	return generatingBalanceOf(addr)
+}
+
+// generatingBalanceGetter returns the generating balance of the account at a fixed height.
+type generatingBalanceGetter func(addr proto.AddressID) (uint64, error)
+
+// newestGeneratingBalancesAt returns the function that gives the newest generating balances of accounts at the given
+// height. The total work is read only once, when this method is called, so the function must not be kept after the
+// state is changed.
+func (s *balances) newestGeneratingBalancesAt(height proto.Height) (generatingBalanceGetter, error) {
+	work, err := s.workBoost.newestWorkAt(height, nil)
+	if err != nil {
+		return nil, errors.Wrapf(err, "failed to get newest work at height %d", height)
+	}
+	return func(addr proto.AddressID) (uint64, error) {
+		gb, gbErr := s.newestGeneratingBalanceWithoutBoost(addr, height)
+		if gbErr != nil {
+			return 0, gbErr
+		}
+		return work.boost(addr, gb)
+	}, nil
+}
+
+// newestGeneratingBalanceWithoutBoost returns the newest generating balance before the boost by the recorded work.
+// It is only for the callers that change the balance first: the commitment check and Ride. They have to pass
+// the result to boostNewestGeneratingBalance. All others must use newestGeneratingBalance.
+func (s *balances) newestGeneratingBalanceWithoutBoost(addr proto.AddressID, height proto.Height) (uint64, error) {
 	startHeight, endHeight := s.sets.RangeForGeneratingBalanceByHeight(height)
 	gb, err := s.newestMinEffectiveBalanceInRange(addr, startHeight, endHeight)
 	if err != nil {
@@ -650,6 +694,19 @@ func (s *balances) newestGeneratingBalance(addr proto.AddressID, height proto.He
 			startHeight, endHeight)
 	}
 	return gb, nil
+}
+
+// boostNewestGeneratingBalance boosts the balance, which the caller made from the result of
+// newestGeneratingBalanceWithoutBoost for the same address and height, by the newest recorded work.
+// The entries changed by the running script replace the entries of the state, changed is nil if there is no script.
+func (s *balances) boostNewestGeneratingBalance(
+	addr proto.AddressID, height proto.Height, balance uint64, changed types.ChangedDataEntryGetter,
+) (uint64, error) {
+	work, err := s.workBoost.newestWorkAt(height, changed)
+	if err != nil {
+		return 0, errors.Wrapf(err, "failed to get newest work at height %d", height)
+	}
+	return work.boost(addr, balance)
 }
 
 func (s *balances) storeChallenge(

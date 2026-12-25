@@ -65,6 +65,7 @@ func generatedObjects() []rideType {
 		rideTransferTransaction{},
 		rideUpdateAssetInfoTransaction{},
 		rideCommitToGenerationTransaction{},
+		rideTdxQuoteReport{},
 	}
 }
 

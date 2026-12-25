@@ -29,7 +29,8 @@ type balancesTestObjects struct {
 
 func createBalances(t *testing.T) *balancesTestObjects {
 	stor := createStorageObjects(t, true)
-	balances, err := newBalances(stor.db, stor.hs, stor.entities.assets, stor.settings, true)
+	boost := newWorkBoost(stor.entities.features, stor.entities.accountsDataStor, stor.settings)
+	balances, err := newBalances(stor.db, stor.hs, stor.entities.assets, boost, stor.settings, true)
 	require.NoError(t, err)
 	return &balancesTestObjects{stor, balances}
 }

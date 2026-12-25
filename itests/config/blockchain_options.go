@@ -121,3 +121,20 @@ func WithGenerationPeriod(generationPeriod uint64) BlockchainOption {
 		return nil
 	}
 }
+
+// WithGenesisDistributions adds accounts to the genesis block. Every item must have a unique non-empty seed text
+// and a positive amount.
+func WithGenesisDistributions(items ...DistributionItem) BlockchainOption {
+	return func(cfg *BlockchainConfig) error {
+		for _, it := range items {
+			if it.SeedText == "" {
+				return errors.New("empty seed text of genesis distribution")
+			}
+			if it.Amount == 0 {
+				return errors.Errorf("zero amount of genesis distribution with seed text %q", it.SeedText)
+			}
+		}
+		cfg.genesisDistributions = append(cfg.genesisDistributions, items...)
+		return nil
+	}
+}

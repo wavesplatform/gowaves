@@ -26,6 +26,19 @@ type rewardVotesRecord struct {
 	decrease uint32
 }
 
+// add counts the vote for the desired reward against the current reward. A negative value means that there is no vote.
+func (r *rewardVotesRecord) add(desired int64, current uint64) {
+	if desired < 0 {
+		return
+	}
+	switch target := uint64(desired); {
+	case target > current:
+		r.increase++
+	case target < current:
+		r.decrease++
+	}
+}
+
 func (r *rewardVotesRecord) marshalBinary() ([]byte, error) {
 	res := make([]byte, rewardVotesRecordSize)
 	binary.BigEndian.PutUint32(res, r.increase)
@@ -126,25 +139,47 @@ func (m *monetaryPolicy) vote(
 	if !isBlockRewardVotingPeriod(start, end, height) { // voting is not started, do nothing
 		return nil // no need to save anything, because voting is not started
 	}
-	if desired < 0 { // there is no vote, nothing to count
-		return m.saveVotes(zeroVotesRecord(), blockID, height)
-	}
-	target := uint64(desired)
 	current, err := m.reward()
 	if err != nil {
 		return err
 	}
-	rec, err := m.newestVotes(height-1, blockRewardActivationHeight, isCappedRewardsActive)
+	rec := zeroVotesRecord()
+	// The first block of the voting period starts a new count. If the voting period takes the whole term, the previous
+	// block belongs to the previous voting period and its votes must not be carried over.
+	if height > start {
+		rec, err = m.newestVotes(height-1, blockRewardActivationHeight, isCappedRewardsActive)
+		if err != nil {
+			return err
+		}
+	}
+	rec.add(desired, current) // without a vote the previous votes of the voting period are kept
+	return m.saveVotes(rec, blockID, height)
+}
+
+// recountVotes counts all the given votes of a voting period against the current reward and saves the result at the
+// height of the last of them.
+func (m *monetaryPolicy) recountVotes(votes []int64, height proto.Height, blockID proto.BlockID) error {
+	current, err := m.reward()
 	if err != nil {
 		return err
 	}
-	switch {
-	case target > current:
-		rec.increase++
-	case target < current:
-		rec.decrease++
+	rec := zeroVotesRecord()
+	for _, desired := range votes {
+		rec.add(desired, current)
 	}
 	return m.saveVotes(rec, blockID, height)
+}
+
+// isRewardChangedAtHeight reports whether the last change of the reward happened at the given height.
+func (m *monetaryPolicy) isRewardChangedAtHeight(height proto.Height) (bool, error) {
+	changes, err := m.getRewardChanges()
+	if err != nil {
+		if isNotFoundInHistoryOrDBErr(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return len(changes) != 0 && changes[len(changes)-1].Height == height, nil
 }
 
 func (m *monetaryPolicy) saveVotes(votes rewardVotesRecord, blockID proto.BlockID, height proto.Height) error {

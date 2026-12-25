@@ -5276,8 +5276,11 @@ func TestDataWithProofsSizeLimit(t *testing.T) {
 		entries DataEntries
 		fee     uint64
 		err     string
+		pbErr   string
 	}{
-		{repeat(deBig, 100), 12345, "total size of DataWithProofs transaction is bigger than 184320 bytes"},
+		// Protobuf transactions are allowed to be larger because of the long proofs after Ride V10 activation.
+		{repeat(deBig, 120), 12345, "total size of DataWithProofs transaction is bigger than 184320 bytes",
+			"total size of DataWithProofs transaction is bigger than 220832 bytes"},
 	}
 	for _, tc := range tests {
 		spk, err := crypto.NewPublicKeyFromBase58("BJ3Q8kNPByCWHwJ3RLn55UPzUDVgnh64EwYAU5iCj6z6")
@@ -5298,7 +5301,9 @@ func TestDataWithProofsSizeLimit(t *testing.T) {
 		txBytes, err = tx.MarshalSignedToProtobuf(TestNetScheme)
 		assert.NoError(t, err)
 		err = tx2.UnmarshalSignedFromProtobuf(txBytes)
-		assert.EqualError(t, err, tc.err, fmt.Sprintf("expected: %s", tc.err))
+		assert.EqualError(t, err, tc.pbErr, fmt.Sprintf("expected: %s", tc.pbErr))
+		err = tx2.UnmarshalFromProtobuf(txBytes)
+		assert.EqualError(t, err, tc.pbErr, fmt.Sprintf("expected: %s", tc.pbErr))
 
 		// Test protobuf payload size
 		payload := tx.ProtoPayload()
@@ -6972,14 +6977,12 @@ func TestCommitToGenerationWithProofsValidations(t *testing.T) {
 			err: "generation period start is too big", valid: false},
 		{version: 1, seed: "PREDEFINED_SEED", start: 12345, fee: 100_000, blsPK: predefinedBLSPK.Bytes(),
 			sig: mustBLSSignature(t, predefinedBLSSK, predefinedBLSPK, 12345), err: "", valid: true},
+		// The commitment signature and the endorser public key are not checked by Validate, because the signed
+		// message depends on the state (Finality Improvements rules). They are checked by the transaction checker.
 		{version: 1, seed: "PREDEFINED_SEED", start: 67890, fee: 100_000, blsPK: predefinedBLSPK.Bytes(),
-			sig: mustBLSSignature(t, predefinedBLSSK, predefinedBLSPK, 12345), err: "invalid commitment signature",
-			valid: false},
+			sig: mustBLSSignature(t, predefinedBLSSK, predefinedBLSPK, 12345), err: "", valid: true},
 		{version: 1, seed: "PREDEFINED_SEED", start: 12345, fee: 100_000, blsPK: brokenBLSPK.Bytes(),
-			sig: mustBLSSignature(t, predefinedBLSSK, predefinedBLSPK, 12345),
-			err: "failed to verify commitment signature: failed to verify PoP, invalid public key: " +
-				"failed to get CIRCL public key: incorrect encoding",
-			valid: false},
+			sig: mustBLSSignature(t, predefinedBLSSK, predefinedBLSPK, 12345), err: "", valid: true},
 	} {
 		t.Run(fmt.Sprintf("%d", i+1), func(t *testing.T) {
 			_, pk, err := crypto.GenerateKeyPair([]byte(tst.seed))
@@ -6997,7 +7000,7 @@ func TestCommitToGenerationWithProofsValidations(t *testing.T) {
 				sig, err = bls.NewSignatureFromBytes(tst.sig)
 				require.NoError(t, err)
 			} else {
-				_, sig, err = bls.ProvePoP(blsSK, blsPK, tst.start)
+				_, sig, err = bls.ProvePoP(blsSK, blsPK, tst.start, nil)
 				require.NoError(t, err)
 			}
 			tx := NewUnsignedCommitToGenerationWithProofs(tst.version, pk, tst.start, blsPK, sig, tst.fee, 12345)
@@ -7012,7 +7015,7 @@ func TestCommitToGenerationWithProofsValidations(t *testing.T) {
 }
 
 func mustBLSSignature(t testing.TB, sk bls.SecretKey, pk bls.PublicKey, start uint32) []byte {
-	_, sig, err := bls.ProvePoP(sk, pk, start)
+	_, sig, err := bls.ProvePoP(sk, pk, start, nil)
 	require.NoError(t, err)
 	return sig.Bytes()
 }
@@ -7036,7 +7039,7 @@ func TestCommitToGenerationWithProofsProtobufRoundTrip(t *testing.T) {
 			require.NoError(t, err)
 			blsPK, err := blsSK.PublicKey()
 			require.NoError(t, err)
-			_, sig, err := bls.ProvePoP(blsSK, blsPK, tst.start)
+			_, sig, err := bls.ProvePoP(blsSK, blsPK, tst.start, nil)
 			require.NoError(t, err)
 			tx := NewUnsignedCommitToGenerationWithProofs(tst.ver, pk, tst.start, blsPK, sig, tst.fee, tst.ts)
 			err = tx.GenerateID(tst.schema)
@@ -7087,7 +7090,7 @@ func TestCommitToGenerationWithProofsToJSON(t *testing.T) {
 			require.NoError(t, err)
 			blsPK, err := blsSK.PublicKey()
 			require.NoError(t, err)
-			_, sig, err := bls.ProvePoP(blsSK, blsPK, tst.start)
+			_, sig, err := bls.ProvePoP(blsSK, blsPK, tst.start, nil)
 			require.NoError(t, err)
 
 			tx := NewUnsignedCommitToGenerationWithProofs(tst.ver, pk, tst.start, blsPK, sig, tst.fee, tst.ts)

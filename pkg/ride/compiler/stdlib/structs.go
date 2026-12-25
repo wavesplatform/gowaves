@@ -23,6 +23,9 @@ type actionsObject struct {
 type rideObject struct {
 	Name    string          `json:"name"`
 	Actions []actionsObject `json:"actions"`
+	// SkipConstructor marks a type that scripts can name, match and read but not construct, like the types that
+	// Scala declares with hideConstructor. The generator makes no constructor function for it either.
+	SkipConstructor bool `json:"skip_constructor"`
 }
 
 type rideObjects struct {
@@ -189,15 +192,16 @@ func mustLoadObjects() map[ast.LibraryVersion]ObjectsSignatures {
 	}
 	appendRemainingStructs(s)
 	res := map[ast.LibraryVersion]ObjectsSignatures{
-		ast.LibV1: {map[string]ObjectInfo{}},
-		ast.LibV2: {map[string]ObjectInfo{}},
-		ast.LibV3: {map[string]ObjectInfo{}},
-		ast.LibV4: {map[string]ObjectInfo{}},
-		ast.LibV5: {map[string]ObjectInfo{}},
-		ast.LibV6: {map[string]ObjectInfo{}},
-		ast.LibV7: {map[string]ObjectInfo{}},
-		ast.LibV8: {map[string]ObjectInfo{}},
-		ast.LibV9: {map[string]ObjectInfo{}},
+		ast.LibV1:  {map[string]ObjectInfo{}},
+		ast.LibV2:  {map[string]ObjectInfo{}},
+		ast.LibV3:  {map[string]ObjectInfo{}},
+		ast.LibV4:  {map[string]ObjectInfo{}},
+		ast.LibV5:  {map[string]ObjectInfo{}},
+		ast.LibV6:  {map[string]ObjectInfo{}},
+		ast.LibV7:  {map[string]ObjectInfo{}},
+		ast.LibV8:  {map[string]ObjectInfo{}},
+		ast.LibV9:  {map[string]ObjectInfo{}},
+		ast.LibV10: {map[string]ObjectInfo{}},
 	}
 	for _, obj := range s.Objects {
 		sort.SliceStable(obj.Actions, func(i, j int) bool {
@@ -215,7 +219,7 @@ func mustLoadObjects() map[ast.LibraryVersion]ObjectsSignatures {
 					Type: ParseType(f.Type),
 				})
 			}
-			if strings.HasSuffix(obj.Name, "Transaction") {
+			if obj.SkipConstructor || strings.HasSuffix(obj.Name, "Transaction") {
 				resInfo.NotConstruct = true
 			}
 			maxVer := ast.CurrentMaxLibraryVersion()

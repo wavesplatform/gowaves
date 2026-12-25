@@ -268,15 +268,54 @@ func (ws *WrappedState) uncheckedWavesBalance(addr proto.WavesAddress) (diffBala
 // This function uses heights from 2 to 1001, where 1001 is the height of the applying block.
 // All changes of effective balance during the applying block are affecting the generating balance.
 func (ws *WrappedState) NewestFullWavesBalance(account proto.Recipient) (*proto.FullWavesBalance, error) {
-	addr, err := ws.NewestRecipientToAddress(account)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to get full Waves balance from wrapped state")
-	}
-	b, err := ws.diff.loadWavesBalance(addr.ID())
+	balance, id, err := ws.fullWavesBalanceWithoutBoost(account)
 	if err != nil {
 		return nil, err
 	}
-	return b.toFullWavesBalance(ws.isLightNodeActivated)
+	// According to the scala node implementation:
+	// Before Light Node activation the generating balance and the recorded work don't change during the script execution.
+	// After the activation the balance is lowered by the script first, then it is boosted by the work, including
+	// the entries written earlier in the same invocation.
+	var changed types.ChangedDataEntryGetter
+	if ws.isLightNodeActivated {
+		changed = ws.diff.changedDataEntry
+	}
+	balance.Generating, err = ws.diff.state.BoostNewestGeneratingBalance(id, balance.Generating, changed)
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to boost generating balance from wrapped state")
+	}
+	return balance, nil
+}
+
+// newestAvailableWavesBalance returns the balance that can be spent. It doesn't need the generating balance, so
+// the recorded work is not read.
+func (ws *WrappedState) newestAvailableWavesBalance(account proto.Recipient) (uint64, error) {
+	balance, _, err := ws.fullWavesBalanceWithoutBoost(account)
+	if err != nil {
+		return 0, err
+	}
+	return balance.Available, nil
+}
+
+// fullWavesBalanceWithoutBoost returns the full Waves balance of the account, where the generating balance is not
+// boosted by the recorded work, and the ID of the account.
+func (ws *WrappedState) fullWavesBalanceWithoutBoost(
+	account proto.Recipient,
+) (*proto.FullWavesBalance, proto.AddressID, error) {
+	addr, err := ws.NewestRecipientToAddress(account)
+	if err != nil {
+		return nil, proto.AddressID{}, errors.Wrap(err, "failed to get full Waves balance from wrapped state")
+	}
+	id := addr.ID()
+	b, err := ws.diff.loadWavesBalance(id)
+	if err != nil {
+		return nil, proto.AddressID{}, err
+	}
+	balance, err := b.toFullWavesBalance(ws.isLightNodeActivated)
+	if err != nil {
+		return nil, proto.AddressID{}, err
+	}
+	return balance, id, nil
 }
 
 func (ws *WrappedState) IsStateUntouched(account proto.Recipient) (bool, error) {
@@ -494,6 +533,14 @@ func (ws *WrappedState) NewestBlockInfoByHeight(height proto.Height) (*proto.Blo
 	return ws.diff.state.NewestBlockInfoByHeight(height)
 }
 
+func (ws *WrappedState) NewestGenerationPeriodOf(height proto.Height) (proto.Height, proto.Height, bool, error) {
+	return ws.diff.state.NewestGenerationPeriodOf(height)
+}
+
+func (ws *WrappedState) NewestIsCommittedGenerator(addr proto.WavesAddress, height proto.Height) (bool, error) {
+	return ws.diff.state.NewestIsCommittedGenerator(addr, height)
+}
+
 func (ws *WrappedState) validateAsset(action proto.ScriptAction, asset proto.OptionalAsset, env environment) (bool, error) {
 	if !asset.Present {
 		return true, nil
@@ -582,7 +629,7 @@ func (ws *WrappedState) validateAsset(action proto.ScriptAction, asset proto.Opt
 			return false, err
 		}
 		localEnv.SetThisFromAssetInfo(assetInfo)
-	case ast.LibV4, ast.LibV5, ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9:
+	case ast.LibV4, ast.LibV5, ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9, ast.LibV10:
 		assetInfo, err := ws.NewestFullAssetInfo(asset.ID)
 		if err != nil {
 			return false, err
@@ -671,11 +718,7 @@ func (ws *WrappedState) validateTransferAction(res *proto.TransferScriptAction, 
 		balance, err = ws.NewestAssetBalance(senderRcp, res.Asset.ID)
 	} else {
 		if env.rideV6Activated() {
-			allBalance, err := ws.NewestFullWavesBalance(senderRcp)
-			if err != nil {
-				return err
-			}
-			balance = allBalance.Available
+			balance, err = ws.newestAvailableWavesBalance(senderRcp)
 		} else {
 			balance, err = ws.NewestWavesBalance(senderRcp)
 		}
@@ -761,11 +804,11 @@ func (ws *WrappedState) validateLeaseAction(res *proto.LeaseScriptAction, restri
 	if err := proto.ValidateLeaseScriptAction(res, restrictions); err != nil {
 		return err
 	}
-	balance, err := ws.NewestFullWavesBalance(proto.NewRecipientFromAddress(ws.callee()))
+	available, err := ws.newestAvailableWavesBalance(proto.NewRecipientFromAddress(ws.callee()))
 	if err != nil {
 		return err
 	}
-	if balance.Available < uint64(res.Amount) {
+	if available < uint64(res.Amount) { // #nosec G115: the amount is validated above.
 		return errors.New("not enough money on the available balance of the account")
 	}
 	return nil
@@ -1326,7 +1369,7 @@ func NewEnvironment(
 	return &EvaluationEnvironment{
 		sch:                                scheme,
 		st:                                 state,
-		h:                                  rideInt(height),
+		h:                                  rideInt(height),    // #nosec G115: height fits in int64.
 		check:                              bytesSizeCheckV1V2, // By default almost unlimited
 		takeStr:                            takeRideStringNotInitialized,
 		validatePaymentsAfter:              internalPaymentsValidationHeight,
@@ -1362,11 +1405,7 @@ func NewEnvironmentWithWrappedState(
 			senderBalance, err = st.NewestAssetBalance(callerRcp, payment.Asset.ID)
 		} else {
 			if env.isRideV6Activated {
-				allBalance, err := st.NewestFullWavesBalance(callerRcp)
-				if err != nil {
-					return nil, err
-				}
-				senderBalance = allBalance.Available
+				senderBalance, err = st.newestAvailableWavesBalance(callerRcp)
 			} else {
 				senderBalance, err = st.NewestWavesBalance(callerRcp)
 			}
