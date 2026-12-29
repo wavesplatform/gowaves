@@ -1,8 +1,8 @@
 package itests
 
 import (
+	"slices"
 	"testing"
-	"time"
 
 	"github.com/ccoveille/go-safecast/v2"
 	"github.com/stretchr/testify/assert"
@@ -11,7 +11,7 @@ import (
 
 	"github.com/wavesplatform/gowaves/itests/config"
 	"github.com/wavesplatform/gowaves/itests/fixtures"
-	"github.com/wavesplatform/gowaves/pkg/crypto/bls"
+	g "github.com/wavesplatform/gowaves/pkg/grpc/generated/waves/node/grpc"
 	"github.com/wavesplatform/gowaves/pkg/proto"
 	"github.com/wavesplatform/gowaves/pkg/settings"
 )
@@ -172,28 +172,59 @@ func (s *IsolatedFinalitySuite) nextPeriodStart() proto.Height {
 	return base + (k+1)*period
 }
 
-// commitmentTransaction creates and signs a CommitToGenerationWithProofs transaction.
+// commitmentTransaction creates and signs a CommitToGenerationWithProofs transaction with the proof of possession
+// in the form required by the Go node at the next height.
 func (s *IsolatedFinalitySuite) commitmentTransaction(
 	acc config.AccountInfo, start uint32,
 ) *proto.CommitToGenerationWithProofs {
-	const ver = 1
-	ts, err := safecast.Convert[uint64](time.Now().UnixMilli())
-	require.NoError(s.T(), err)
-
-	_, cs, err := bls.ProvePoP(acc.BLSSecretKey, acc.BLSPublicKey, start)
-	require.NoError(s.T(), err)
-	ok, err := bls.VerifyPoP(acc.BLSPublicKey, start, cs)
-	require.NoError(s.T(), err)
-	assert.True(s.T(), ok)
-	f, err := safecast.Convert[uint64](fee)
-	require.NoError(s.T(), err)
-	tx := proto.NewUnsignedCommitToGenerationWithProofs(ver, acc.PublicKey, start, acc.BLSPublicKey, cs, f, ts)
-	err = tx.Sign(s.Cfg.BlockchainSettings.AddressSchemeCharacter, acc.SecretKey)
-	require.NoError(s.T(), err)
-	return tx
+	bound := provenInferenceActiveAtNextHeight(s.T(), s.Client)
+	return newCommitmentTransaction(s.T(), s.Cfg.BlockchainSettings.AddressSchemeCharacter, acc, start, bound)
 }
 
 func TestIsolatedFinalitySuite(t *testing.T) {
 	t.Parallel()
 	suite.Run(t, new(IsolatedFinalitySuite))
+}
+
+// IsolatedProvenInferenceSuite runs the tests of IsolatedFinalitySuite on a blockchain that pre-activates only
+// feature 27 "Proven Inference", which activates feature 25 "Deterministic Finality" too.
+type IsolatedProvenInferenceSuite struct {
+	IsolatedFinalitySuite
+}
+
+func (s *IsolatedProvenInferenceSuite) SetupSuite() {
+	s.BaseSetup(
+		config.WithPreactivatedFeatures([]config.FeatureInfo{{Feature: int16(settings.ProvenInference), Height: 1}}),
+		config.WithGenerationPeriod(3),
+	)
+}
+
+func (s *IsolatedProvenInferenceSuite) TestActivation() {
+	const (
+		activationHeight = 1
+		firstRewarded    = 2
+		fullReward       = 30_0000_0000 // 30 WAVES
+	)
+	s.Client.WaitForHeight(s.T(), firstRewarded, config.WaitWithContext(s.MainCtx))
+
+	require.NotContains(s.T(), s.Cfg.BlockchainSettings.PreactivatedFeatures, int16(settings.DeterministicFinality))
+	status := s.Client.GRPCClient.GetFeatureActivationStatusInfo(s.T(), firstRewarded)
+	for _, id := range []settings.Feature{settings.DeterministicFinality, settings.ProvenInference} {
+		i := slices.IndexFunc(status.GetFeatures(), func(f *g.FeatureActivationStatus) bool {
+			return settings.Feature(f.GetId()) == id
+		})
+		require.GreaterOrEqual(s.T(), i, 0, "no status of feature %d", id)
+		f := status.GetFeatures()[i]
+		assert.Equal(s.T(), g.FeatureActivationStatus_ACTIVATED, f.GetBlockchainStatus(), "feature %d", id)
+		assert.Equal(s.T(), g.FeatureActivationStatus_IMPLEMENTED, f.GetNodeStatus(), "feature %d", id)
+		assert.Equal(s.T(), int32(activationHeight), f.GetActivationHeight(), "feature %d", id)
+	}
+
+	reward := s.Client.HTTPClient.RewardsAtHeight(s.T(), firstRewarded)
+	assert.Equal(s.T(), uint64(fullReward), reward.CurrentReward)
+}
+
+func TestIsolatedProvenInferenceSuite(t *testing.T) {
+	t.Parallel()
+	suite.Run(t, new(IsolatedProvenInferenceSuite))
 }

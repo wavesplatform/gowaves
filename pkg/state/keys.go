@@ -22,6 +22,7 @@ const (
 	aliasKeySize             = 1 + 2 + proto.AliasMaxLength
 	addressToAliasesKeySize  = 1 + proto.AddressIDSize
 	disabledAliasKeySize     = 1 + 2 + proto.AliasMaxLength
+	activatedFeaturesKeySize = 1 + 2
 	approvedFeaturesKeySize  = 1 + 2
 	votesFeaturesKeySize     = 1 + 2
 	invokeResultKeySize      = 1 + crypto.DigestSize
@@ -443,6 +444,16 @@ func (k *activatedFeaturesKey) bytes() ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+func (k *activatedFeaturesKey) unmarshal(data []byte) error {
+	if len(data) != activatedFeaturesKeySize {
+		return errInvalidDataSize
+	}
+	if data[0] != activatedFeaturesKeyPrefix {
+		return errInvalidPrefix
+	}
+	return binary.Read(bytes.NewReader(data[1:]), binary.BigEndian, &k.featureID)
 }
 
 type approvedFeaturesKey struct {

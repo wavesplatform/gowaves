@@ -327,11 +327,12 @@ func (id BlockID) Equals(other BlockID) bool {
 type ChallengedHeader struct {
 	Timestamp uint64 `json:"timestamp"`
 	NxtConsensus
-	Features           []int16          `json:"features,omitempty"`
-	GeneratorPublicKey crypto.PublicKey `json:"generatorPublicKey"`
-	RewardVote         int64            `json:"desiredReward"`
-	StateHash          crypto.Digest    `json:"stateHash"`
-	BlockSignature     crypto.Signature `json:"headerSignature"`
+	Features           []int16             `json:"features,omitempty"`
+	GeneratorPublicKey crypto.PublicKey    `json:"generatorPublicKey"`
+	RewardVote         int64               `json:"desiredReward"`
+	StateHash          *crypto.Digest      `json:"stateHash,omitempty"` // is nil if the original block has no state hash
+	BlockSignature     crypto.Signature    `json:"headerSignature"`
+	FinalizationVoting *FinalizationVoting `json:"finalizationVoting,omitempty"`
 }
 
 func int16SliceToUint32(ins []int16) []uint32 {
@@ -347,6 +348,17 @@ func (ch *ChallengedHeader) ToProtobuf() (*g.Block_Header_ChallengedHeader, erro
 	if err != nil {
 		return nil, err
 	}
+	var stateHash []byte
+	if ch.StateHash != nil {
+		stateHash = ch.StateHash.Bytes()
+	}
+	var finalizationVoting *g.FinalizationVoting
+	if ch.FinalizationVoting != nil {
+		finalizationVoting, err = ch.FinalizationVoting.ToProtobuf()
+		if err != nil {
+			return nil, err
+		}
+	}
 	return &g.Block_Header_ChallengedHeader{
 		BaseTarget:          int64(ch.BaseTarget),
 		GenerationSignature: ch.GenSignature,
@@ -354,8 +366,9 @@ func (ch *ChallengedHeader) ToProtobuf() (*g.Block_Header_ChallengedHeader, erro
 		Timestamp:           int64(ch.Timestamp),
 		Generator:           ch.GeneratorPublicKey.Bytes(),
 		RewardVote:          ch.RewardVote,
-		StateHash:           ch.StateHash.Bytes(),
+		StateHash:           stateHash,
 		HeaderSignature:     headerSig,
+		FinalizationVoting:  finalizationVoting,
 	}, nil
 }
 
@@ -431,13 +444,13 @@ func featuresFromBinary(data []byte) ([]int16, error) {
 	return res, nil
 }
 
-func (b *BlockHeader) origHeader() (*BlockHeader, bool) {
+// OriginalHeader returns the header of the challenged (original) block restored from the challenged header
+// and true. If the block has no challenged header, the header itself and false are returned.
+func (b *BlockHeader) OriginalHeader() (*BlockHeader, bool) {
 	ch, present := b.GetChallengedHeader()
 	if !present { // fast path
 		return b, false
 	}
-	chSH := ch.StateHash // make a copy of the original value
-
 	orig := *b
 	orig.ChallengedHeader = nil // remove the challenged header
 	orig.Timestamp = ch.Timestamp
@@ -445,8 +458,9 @@ func (b *BlockHeader) origHeader() (*BlockHeader, bool) {
 	orig.Features = ch.Features
 	orig.GeneratorPublicKey = ch.GeneratorPublicKey
 	orig.RewardVote = ch.RewardVote
-	orig.StateHash = &chSH
+	orig.StateHash = ch.StateHash
 	orig.BlockSignature = ch.BlockSignature
+	orig.FinalizationVoting = ch.FinalizationVoting
 	return &orig, true
 }
 
@@ -767,6 +781,14 @@ func (b *Block) SetTransactionsRootIfPossible(scheme Scheme) error {
 	return b.SetTransactionsRoot(scheme)
 }
 
+// verifyGeneratorSignature verifies the signature made by a block generator. Signatures of weak public keys are
+// never valid, because anyone can make them. The check doesn't depend on feature activation, as in the Scala node.
+func verifyGeneratorSignature(pk crypto.PublicKey, sig crypto.Signature, data []byte) bool {
+	return !crypto.IsWeakPublicKey(pk) && crypto.Verify(pk, sig, data)
+}
+
+// VerifySignature verifies the signature of the block and the signature of the challenged header if there is one.
+// Both of them are invalid if they are made with a weak public key.
 func (b *Block) VerifySignature(scheme Scheme) (bool, error) {
 	if b.Version < ProtobufBlockVersion {
 		buf := bytebufferpool.Get()
@@ -774,19 +796,19 @@ func (b *Block) VerifySignature(scheme Scheme) (bool, error) {
 		if _, err := b.WriteToWithoutSignature(buf, scheme); err != nil {
 			return false, err
 		}
-		return crypto.Verify(b.GeneratorPublicKey, b.BlockSignature, buf.Bytes()), nil
+		return verifyGeneratorSignature(b.GeneratorPublicKey, b.BlockSignature, buf.Bytes()), nil
 	}
 
 	headerBytes, err := b.MarshalHeaderToProtobufWithoutSignature(scheme)
 	if err != nil {
 		return false, errors.Wrap(err, "failed to marshal header to protobuf")
 	}
-	isHeaderValid := crypto.Verify(b.GeneratorPublicKey, b.BlockSignature, headerBytes)
+	isHeaderValid := verifyGeneratorSignature(b.GeneratorPublicKey, b.BlockSignature, headerBytes)
 	if !isHeaderValid { // fast path, block is invalid
 		return false, nil
 	}
 
-	origHeader, changed := b.origHeader()
+	origHeader, changed := b.OriginalHeader()
 	if !changed { // fast path, valid block without challenge
 		return true, nil
 	}
@@ -795,8 +817,7 @@ func (b *Block) VerifySignature(scheme Scheme) (bool, error) {
 	if err != nil {
 		return false, errors.Wrap(err, "failed to marshal challenged header to protobuf")
 	}
-	isOrigHeaderValid := crypto.Verify(origHeader.GeneratorPublicKey, origHeader.BlockSignature, origHeaderBytes)
-	return isOrigHeaderValid, nil
+	return verifyGeneratorSignature(origHeader.GeneratorPublicKey, origHeader.BlockSignature, origHeaderBytes), nil
 }
 
 func (b *Block) VerifyTransactionsRoot(scheme Scheme) (bool, error) {

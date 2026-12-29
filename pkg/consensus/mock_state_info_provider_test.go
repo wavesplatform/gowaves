@@ -355,6 +355,66 @@ func (_c *MockstateInfoProvider_NewestIsActiveAtHeight_Call) RunAndReturn(run fu
 	return _c
 }
 
+// NewestIsProvenInferenceActiveAtHeight provides a mock function for the type MockstateInfoProvider
+func (_mock *MockstateInfoProvider) NewestIsProvenInferenceActiveAtHeight(height proto.Height) (bool, error) {
+	ret := _mock.Called(height)
+
+	if len(ret) == 0 {
+		panic("no return value specified for NewestIsProvenInferenceActiveAtHeight")
+	}
+
+	var r0 bool
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(proto.Height) (bool, error)); ok {
+		return returnFunc(height)
+	}
+	if returnFunc, ok := ret.Get(0).(func(proto.Height) bool); ok {
+		r0 = returnFunc(height)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+	if returnFunc, ok := ret.Get(1).(func(proto.Height) error); ok {
+		r1 = returnFunc(height)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockstateInfoProvider_NewestIsProvenInferenceActiveAtHeight_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'NewestIsProvenInferenceActiveAtHeight'
+type MockstateInfoProvider_NewestIsProvenInferenceActiveAtHeight_Call struct {
+	*mock.Call
+}
+
+// NewestIsProvenInferenceActiveAtHeight is a helper method to define mock.On call
+//   - height proto.Height
+func (_e *MockstateInfoProvider_Expecter) NewestIsProvenInferenceActiveAtHeight(height any) *MockstateInfoProvider_NewestIsProvenInferenceActiveAtHeight_Call {
+	return &MockstateInfoProvider_NewestIsProvenInferenceActiveAtHeight_Call{Call: _e.mock.On("NewestIsProvenInferenceActiveAtHeight", height)}
+}
+
+func (_c *MockstateInfoProvider_NewestIsProvenInferenceActiveAtHeight_Call) Run(run func(height proto.Height)) *MockstateInfoProvider_NewestIsProvenInferenceActiveAtHeight_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 proto.Height
+		if args[0] != nil {
+			arg0 = args[0].(proto.Height)
+		}
+		run(
+			arg0,
+		)
+	})
+	return _c
+}
+
+func (_c *MockstateInfoProvider_NewestIsProvenInferenceActiveAtHeight_Call) Return(b bool, err error) *MockstateInfoProvider_NewestIsProvenInferenceActiveAtHeight_Call {
+	_c.Call.Return(b, err)
+	return _c
+}
+
+func (_c *MockstateInfoProvider_NewestIsProvenInferenceActiveAtHeight_Call) RunAndReturn(run func(height proto.Height) (bool, error)) *MockstateInfoProvider_NewestIsProvenInferenceActiveAtHeight_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // NewestMinerGeneratingBalance provides a mock function for the type MockstateInfoProvider
 func (_mock *MockstateInfoProvider) NewestMinerGeneratingBalance(header *proto.BlockHeader, height proto.Height) (uint64, error) {
 	ret := _mock.Called(header, height)

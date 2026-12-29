@@ -192,6 +192,8 @@ func (a *MicroBlock) UnmarshalBinary(b []byte, scheme Scheme) error {
 	return nil
 }
 
+// VerifySignature verifies the signature of the microblock itself. It doesn't reject weak public keys, as the Scala
+// node doesn't, they are rejected by Block.VerifySignature of the extended block.
 func (a *MicroBlock) VerifySignature(scheme Scheme) (bool, error) {
 	buf := bytebufferpool.Get()
 	defer bytebufferpool.Put(buf)

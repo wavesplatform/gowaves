@@ -50,6 +50,7 @@ const (
 	LibV7
 	LibV8
 	LibV9
+	LibV10
 	maxVersion // Keep this constant last, used to determine maximum Ride version.
 )
 

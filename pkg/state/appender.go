@@ -4,6 +4,7 @@ import (
 	stderrs "errors"
 	"fmt"
 	"log/slog"
+	"slices"
 
 	"github.com/ccoveille/go-safecast/v2"
 	"github.com/mr-tron/base58"
@@ -105,7 +106,7 @@ func newTxAppender(
 	}
 	ia := newInvokeApplier(state, sc, txHandler, stor, settings, blockDiffer, diffStorInvoke, diffApplier)
 	ethKindResolver := proto.NewEthereumTransactionKindResolver(state, settings.AddressSchemeCharacter)
-	finalizer := newFinalizer(stor.generators, stor.finality)
+	finalizer := newFinalizer(stor.generators, stor.finality, stor.features)
 	return &txAppender{
 		sc:                 sc,
 		ia:                 ia,
@@ -404,26 +405,157 @@ func (a *txAppender) verifyWavesTxSigAndData(
 	if err != nil {
 		return err
 	}
-	if checkSequentially := params.validatingUtx; checkSequentially {
+	// In a block with a challenged header any error of a transaction elides it, so the result of the check has to be
+	// known here. The verifier must not be used, because its error can belong to the block or to another transaction,
+	// and it would be lost if it was taken for an error of this one.
+	_, isBlockWithChallenge := params.block.GetChallengedHeader()
+	if checkSequentially := params.validatingUtx || isBlockWithChallenge; checkSequentially {
 		vp := proto.TransactionValidationParams{
 			Scheme:       a.settings.AddressSchemeCharacter,
 			CheckVersion: params.lightNodeActivated,
 		}
 		// In UTX it is not very useful to check signatures in separate goroutines,
 		// because they have to be checked in each validateNextTx() anyway.
-		return checkTx(tx, checkTxSig, checkOrder1, checkOrder2, vp)
+		return checkTx(tx, checkTxSig, checkOrder1, checkOrder2, params.rideV6Activated, vp)
 	}
 	// Send transaction for validation of transaction's data correctness (using tx.Validate() method)
 	// and simple cryptographic signature verification (using tx.Verify() and PK).
 	task := &verifyTask{
-		taskType:     verifyTx,
-		tx:           tx,
-		checkTxSig:   checkTxSig,
-		checkOrder1:  checkOrder1,
-		checkOrder2:  checkOrder2,
-		checkVersion: params.lightNodeActivated,
+		taskType:        verifyTx,
+		tx:              tx,
+		checkTxSig:      checkTxSig,
+		checkOrder1:     checkOrder1,
+		checkOrder2:     checkOrder2,
+		checkVersion:    params.lightNodeActivated,
+		rideV6Activated: params.rideV6Activated,
 	}
 	return params.chans.trySend(task)
+}
+
+// checkLegacySignatures rejects a transaction or an order of version 1, which has a signature instead of proofs, if
+// the account that signed it has a script. As in the Scala node, any script counts, even a dApp without a verifier.
+// The accounts from skipped are not checked. The script itself is never run for such a transaction, so the check
+// doesn't depend on activated features.
+func (a *txAppender) checkLegacySignatures(tx proto.Transaction, skipped map[proto.WavesAddress]struct{}) error {
+	info := tx.GetTypeInfo()
+	if info.Type == proto.GenesisTransaction { // It has no sender.
+		return nil
+	}
+	if info.ProofVersion == proto.Signature {
+		scripted, err := a.isScriptedAccount(tx.GetSender, skipped)
+		if err != nil {
+			return errs.Extend(err, "failed to check script of transaction sender")
+		}
+		if scripted {
+			return errs.NewTxValidationError("Can't process transaction with signature from scripted account")
+		}
+	}
+	exchange, ok := tx.(proto.Exchange)
+	if !ok {
+		return nil
+	}
+	for _, order := range []proto.Order{exchange.GetOrder1(), exchange.GetOrder2()} {
+		if order.GetVersion() != proto.OrderVersionV1 {
+			continue
+		}
+		scripted, err := a.isScriptedAccount(order.GetSender, skipped)
+		if err != nil {
+			return errs.Extend(err, "failed to check script of order sender")
+		}
+		if scripted {
+			return errs.NewTxValidationError("Can't process order with signature from scripted account")
+		}
+	}
+	return nil
+}
+
+// isScriptedAccount returns true if the account has any script and is not one of skipped.
+func (a *txAppender) isScriptedAccount(
+	getSender func(proto.Scheme) (proto.Address, error), skipped map[proto.WavesAddress]struct{},
+) (bool, error) {
+	addr, err := a.senderWavesAddress(getSender)
+	if err != nil {
+		return false, err
+	}
+	if _, ok := skipped[addr]; ok {
+		return false, nil
+	}
+	return a.stor.scriptsStorage.newestAccountHasScript(addr)
+}
+
+func (a *txAppender) senderWavesAddress(
+	getSender func(proto.Scheme) (proto.Address, error),
+) (proto.WavesAddress, error) {
+	sender, err := getSender(a.settings.AddressSchemeCharacter)
+	if err != nil {
+		return proto.WavesAddress{}, errors.Wrap(err, "failed to get sender")
+	}
+	addr, err := sender.ToWavesAddress(a.settings.AddressSchemeCharacter)
+	if err != nil {
+		return proto.WavesAddress{}, errors.Wrapf(err, "failed to transform (%T) to WavesAddress", sender)
+	}
+	return addr, nil
+}
+
+// verifyTxsOfChallengingBlock checks the data and the signatures of all transactions of a block with a challenged
+// header before any of them is applied. An error makes the whole block invalid, the transaction is not elided:
+//   - The Scala node can't even parse a block with invalid data of a transaction.
+//   - The Scala node accepts a challenge only if the original block is invalid because of its state hash and nothing
+//     else. The original block has the same transactions and the same parent, so it's invalid with the same signature.
+//
+// Whether a signature is checked depends on the script of the account, and only SetScript changes it. In the original
+// block the result of SetScript can differ, so signatures of the account after its SetScript are not checked here.
+// They are checked when the transaction is applied, and an invalid one elides the transaction.
+func (a *txAppender) verifyTxsOfChallengingBlock(
+	txs []proto.Transaction, rideV6Activated, lightNodeActivated bool,
+) error {
+	scheme := a.settings.AddressSchemeCharacter
+	vp := proto.TransactionValidationParams{Scheme: scheme, CheckVersion: lightNodeActivated}
+	scriptSetters := make(map[proto.WavesAddress]struct{})
+	for i, tx := range txs {
+		sender, checkTxSig, err := a.isVerifiedBySignature(tx.GetSender, scriptSetters)
+		if err != nil {
+			return errs.Extend(err, fmt.Sprintf("failed to check sender of transaction %d", i+1))
+		}
+		var checkOrder1, checkOrder2 bool
+		if exchange, ok := tx.(proto.Exchange); ok {
+			if _, checkOrder1, err = a.isVerifiedBySignature(exchange.GetOrder1().GetSender, scriptSetters); err != nil {
+				return errs.Extend(err, fmt.Sprintf("failed to check sender of first order of transaction %d", i+1))
+			}
+			if _, checkOrder2, err = a.isVerifiedBySignature(exchange.GetOrder2().GetSender, scriptSetters); err != nil {
+				return errs.Extend(err, fmt.Sprintf("failed to check sender of second order of transaction %d", i+1))
+			}
+		}
+		if err = a.checkLegacySignatures(tx, scriptSetters); err != nil {
+			return errs.Extend(err, fmt.Sprintf("invalid transaction %d of block with challenged header", i+1))
+		}
+		if err = checkTx(tx, checkTxSig, checkOrder1, checkOrder2, rideV6Activated, vp); err != nil {
+			return errs.Extend(err, fmt.Sprintf("invalid transaction %d of block with challenged header", i+1))
+		}
+		if tx.GetTypeInfo().Type == proto.SetScriptTransaction {
+			scriptSetters[sender] = struct{}{}
+		}
+	}
+	return nil
+}
+
+// isVerifiedBySignature returns the address of the account and true if the account has no verifier script and is not
+// one of scriptSetters.
+func (a *txAppender) isVerifiedBySignature(
+	getSender func(proto.Scheme) (proto.Address, error), scriptSetters map[proto.WavesAddress]struct{},
+) (proto.WavesAddress, bool, error) {
+	addr, err := a.senderWavesAddress(getSender)
+	if err != nil {
+		return proto.WavesAddress{}, false, err
+	}
+	if _, ok := scriptSetters[addr]; ok {
+		return addr, false, nil
+	}
+	hasVerifier, err := a.stor.scriptsStorage.newestAccountHasVerifier(addr)
+	if err != nil {
+		return proto.WavesAddress{}, false, errors.Wrap(err, "failed to check verifier of account")
+	}
+	return addr, !hasVerifier, nil
 }
 
 // appendTxParams contains params which are necessary for tx or block appending
@@ -574,6 +706,10 @@ func (a *txAppender) appendTx(tx proto.Transaction, params *appendTxParams) (txS
 	}()
 
 	blockID := params.checkerInfo.blockID
+	// Check the proofs size first, as Scala does in TransactionDiffer.validateCommon.
+	if err := a.checkTxsProofsSize(tx); err != nil {
+		return txSnapshot{}, err
+	}
 	// Check that Protobuf transactions are accepted.
 	if err := a.checkProtobufVersion(tx, params.blockV5Activated); err != nil {
 		return txSnapshot{}, err
@@ -685,6 +821,9 @@ func (a *txAppender) appendRegularTx(
 		return txSnapshot{}, nil, errs.Extend(err, "account has verifier")
 	}
 
+	if err = a.checkLegacySignatures(tx, nil); err != nil {
+		return txSnapshot{}, nil, err
+	}
 	if err = a.verifyWavesTxSigAndData(tx, params, accountHasVerifierScript); err != nil {
 		return txSnapshot{}, nil, errs.Extend(err, "tx signature or data verification failed")
 	}
@@ -716,6 +855,13 @@ func (a *txAppender) appendRegularTx(
 	return snapshot, applicationRes.changes.addresses(), nil
 }
 
+func isElidedTxSnapshot(snapshots []proto.AtomicSnapshot) bool {
+	return slices.ContainsFunc(snapshots, func(s proto.AtomicSnapshot) bool {
+		status, ok := s.(*proto.TransactionStatusSnapshot)
+		return ok && status.Status == proto.TransactionElided
+	})
+}
+
 func (a *txAppender) applySnapshotInLightNode(
 	params *appendBlockParams,
 	blockInfo *proto.BlockInfo,
@@ -743,10 +889,13 @@ func (a *txAppender) applySnapshotInLightNode(
 		}
 		stateHash = txSh
 		// Calculate tx fee before applying the snapshot, because the transaction can change the sponsorship
-		// of its fee asset.
-		minerFee, fErr := a.blockDiffer.txMinerFee(tx)
-		if fErr != nil {
-			return crypto.Digest{}, errors.Wrapf(fErr, "failed to count miner fee for tx %d", i+1)
+		// of its fee asset. Nobody pays the fee of an elided transaction.
+		minerFee := newFeeDistribution()
+		if !isElidedTxSnapshot(txs) {
+			var fErr error
+			if minerFee, fErr = a.blockDiffer.txMinerFee(tx); fErr != nil {
+				return crypto.Digest{}, errors.Wrapf(fErr, "failed to count miner fee for tx %d", i+1)
+			}
 		}
 		regSnapshots := txSnapshot{regular: txs}
 		if err := regSnapshots.Apply(a.txHandler.sa, tx, false); err != nil {
@@ -782,6 +931,12 @@ func (a *txAppender) appendTxs(
 		return proto.BlockSnapshot{}, crypto.Digest{}, err
 	}
 	_, isBlockWithChallenge := params.block.GetChallengedHeader()
+	if isBlockWithChallenge {
+		vErr := a.verifyTxsOfChallengingBlock(params.transactions, info.rideV6Activated, lightNodeActivated)
+		if vErr != nil {
+			return proto.BlockSnapshot{}, crypto.Digest{}, vErr
+		}
+	}
 	// Check and append transactions.
 	var bs proto.BlockSnapshot
 	appendTxArgs := &appendTxParams{
@@ -888,6 +1043,11 @@ func (a *txAppender) appendBlock(params *appendBlockParams) error {
 		a.sc.resetComplexity()
 		a.totalScriptsRuns = 0
 	}()
+	// Proofs of all transactions are checked before the transactions are executed or their snapshots are applied,
+	// so the light node path is covered too (Scala BlockDiffer.fromBlock and BlockDiffer.fromMicroBlock).
+	if err := a.checkTxsProofsSize(params.transactions...); err != nil {
+		return fmt.Errorf("failed to check transactions proofs of block '%s': %w", params.block.BlockID().String(), err)
+	}
 	chkInfo, err := a.createCheckerInfo(params)
 	if err != nil {
 		return err
@@ -912,12 +1072,18 @@ func (a *txAppender) appendBlock(params *appendBlockParams) error {
 	defer hasher.Release()
 
 	// Process block finalization.
-	_, challenged := params.block.GetChallengedHeader()
+	original, challenged := params.block.OriginalHeader()
 	voting, hasFinalizationVoting := params.block.GetFinalizationVoting()
 	// Challenged blocks must not contain finalization voting, so treat this as an error.
 	if challenged && hasFinalizationVoting {
 		return fmt.Errorf("block '%s' at height %d has finalization voting but is challenged, which is invalid",
 			params.block.BlockID().String(), currentBlockHeight)
+	}
+	if hasParent && challenged {
+		if fErr := a.finalizer.checkChallengedBlockFinalization(original, currentBlockHeight); fErr != nil {
+			return fmt.Errorf("invalid finalization voting of block challenged by block '%s' at %d: %w",
+				params.block.BlockID().String(), currentBlockHeight, fErr)
+		}
 	}
 	// Skip finalization processing for the genesis block, which has no parent.
 	if hasParent && hasFinalizationVoting {

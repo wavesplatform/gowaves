@@ -85,7 +85,7 @@ const (
 )
 
 func ProtocolVersion() Version {
-	const major, minor, patch = 1, 5, 0
+	const major, minor, patch = 1, 7, 0
 	return NewVersion(major, minor, patch)
 }
 

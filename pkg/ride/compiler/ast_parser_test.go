@@ -5,6 +5,7 @@ import (
 	"embed"
 	"encoding/base64"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"strconv"
@@ -76,10 +77,10 @@ func TestDirectivesCompileFail(t *testing.T) {
 		errorMsg []string
 	}{
 		{`
-{-# STDLIB_VERSION 10 #-}
+{-# STDLIB_VERSION 11 #-}
 {-# CONTENT_TYPE DAPP #-}
 {-# SCRIPT_TYPE ACCOUNT #-}`,
-			[]string{"(2:20, 2:22): Invalid directive 'STDLIB_VERSION': unsupported library version '10'"}},
+			[]string{"(2:20, 2:22): Invalid directive 'STDLIB_VERSION': unsupported library version '11'"}},
 		{`
 {-# STDLIB_VERSION 0 #-}
 {-# CONTENT_TYPE DAPP #-}
@@ -573,6 +574,72 @@ let d = c :+ true
 `, false, "AAIFAAAAAAAAAAIIAgAAAAQAAAAAAWEDBgkABEwAAAACAgAAAAZzdHJpbmcFAAAAA25pbAkABEwAAAACAAAAAAAAAAABBQAAAANuaWwAAAAAAWIJAARNAAAAAgUAAAABYQIAAAABYQAAAAABYwkABE0AAAACBQAAAAFiBQAAAANuaWwAAAAAAWQJAARNAAAAAgUAAAABYwYAAAAAAAAAAMlcQqo="},
 	} {
 		compareScriptsOrError(t, test.code, test.fail, test.expected, false, false)
+	}
+}
+
+// TestListOpAssociativity checks that the list operators are grouped as by the Scala parser:
+// '++' and ':+' are left-associative and bind tighter than '::', which is right-associative.
+func TestListOpAssociativity(t *testing.T) {
+	compile := func(t *testing.T, code string) []byte {
+		script, errs := Compile(DappV6Directive+code, false, false)
+		require.Empty(t, errs, code)
+		return script
+	}
+	for _, test := range []struct {
+		code     string
+		grouping string
+	}{
+		{`let a = 1 :: 2 :: [3]`, `let a = 1 :: (2 :: [3])`},
+		{`let a = "a" :: 1 :: true :: nil`, `let a = "a" :: (1 :: (true :: nil))`},
+		{`let a = [1] ++ [2] ++ [3]`, `let a = ([1] ++ [2]) ++ [3]`},
+		{`let a = [1] :+ 2 :+ 3`, `let a = ([1] :+ 2) :+ 3`},
+		{`let a = [1] ++ [2] :+ 3 ++ [4]`, `let a = (([1] ++ [2]) :+ 3) ++ [4]`},
+		{`let a = 0 :: [1] ++ [2]`, `let a = 0 :: ([1] ++ [2])`},
+		{`let a = 0 :: [1] :+ 2`, `let a = 0 :: ([1] :+ 2)`},
+		{`let a = [0] ++ [1] :: [[2]]`, `let a = ([0] ++ [1]) :: [[2]]`},
+		{`let a = 1 :: [2] ++ [3] :: [[4]]`, `let a = 1 :: (([2] ++ [3]) :: [[4]])`},
+		{`let a = 1 + 2 :: 3 * 4 :: [5]`, `let a = (1 + 2) :: ((3 * 4) :: [5])`},
+	} {
+		t.Run(test.code, func(t *testing.T) {
+			assert.Equal(t, compile(t, test.grouping), compile(t, test.code))
+		})
+	}
+	// The element type of a cons is the union of the head type and the element type of the tail.
+	compile(t, `
+let a = [1] :: [[2]]
+let b = a[0] ++ [3]`)
+	for _, test := range []struct {
+		code     string
+		fail     bool
+		expected string
+	}{
+		// The type of a chain of concatenations accumulates the element types of all operands.
+		{`
+let a = [1] ++ ["a"] ++ [true]
+let b = a[0] + 1`, true,
+			"(6:9, 6:17): Unexpected types for '+' operator 'Boolean|Int|String' and 'Int'"},
+		{`let a = 1 :: 2`, true, "(4:14, 4:15): Unexpected types for '::' operator 'Int' and 'Int'"},
+		{`let a = 1 :: 2 :: 3`, true, "(4:19, 4:20): Unexpected types for '::' operator 'Int' and 'Int'"},
+		{`let a = 1 :+ 2`, true, "(4:14, 4:15): Unexpected types for ':+' operator 'Int' and 'Int'"},
+		{`let a = [1] ++ 2`, true, "(4:16, 4:17): Unexpected types for '++' operator 'List[Int]' and 'Int'"},
+		// A union of lists is a list of the union of their element types, as in Scala.
+		{`
+func f(a: List[Int]|List[String]) = {
+  let b = a ++ [true]
+  b[0] + 1
+}`, true, "(7:3, 8:0): Unexpected types for '+' operator 'Boolean|Int|String' and 'Int'"},
+		// As Scala, '++' rejects a union with a member that is not a list.
+		{`func f(a: List[Int]|Unit) = a ++ ["s"]`, true,
+			"(4:34, 4:39): Unexpected types for '++' operator 'List[Int]|Unit' and 'List[String]'"},
+		{`func f(a: List[Int]|Unit) = ["s"] ++ a`, true,
+			"(4:38, 4:39): Unexpected types for '++' operator 'List[String]' and 'List[Int]|Unit'"},
+		{`func f(a: List[Int]|Unit, c: List[String]|Unit) = a ++ c`, true,
+			"(4:56, 4:57): Unexpected types for '++' operator 'List[Int]|Unit' and 'List[String]|Unit'"},
+		{`func f(a: List[Int]|String) = a ++ [true]`, true,
+			"(4:36, 4:42): Unexpected types for '++' operator 'List[Int]|String' and 'List[Boolean]'"},
+	} {
+		code := DappV6Directive + test.code
+		compareScriptsOrError(t, code, test.fail, test.expected, false, false)
 	}
 }
 
@@ -1146,4 +1213,232 @@ func TestVarsAndFuncsWithLastRideVersion(t *testing.T) {
 	expectedLen := int(ast.CurrentMaxLibraryVersion())
 	assert.Len(t, vars.Vars, expectedLen)
 	assert.Len(t, funcs, expectedLen)
+}
+
+// rideV10NewFunctions lists the compiler signatures that Ride V10 adds on top of V9.
+func rideV10NewFunctions() []string {
+	return []string{
+		"mlDsa44Verify", "mlDsa65Verify", "mlDsa87Verify",
+		"ed25519Verify", "parseDstackMrConfig", "validateX509Crl", "dcapIssuerRole", "parseDcapCollateralMetadata",
+		"validateCertificateChainOffline", "tdxQuoteCollateralKeys", "verifyTdxQuote",
+		"generationPeriod", "isCommittedGenerator",
+	}
+}
+
+func TestStdlibV10ExtendsV9(t *testing.T) {
+	funcs := stdlib.FuncsByVersion()
+	v9, v10 := funcs[ast.LibV9].Funcs, funcs[ast.LibV10].Funcs
+	for name, sig := range v9 {
+		assert.Equal(t, sig, v10[name], "signature of %q differs between V9 and V10", name)
+	}
+	var added []string
+	for name := range v10 {
+		if _, ok := v9[name]; !ok {
+			added = append(added, name)
+		}
+	}
+	assert.ElementsMatch(t, rideV10NewFunctions(), added)
+
+	// V10 adds the type TdxQuoteReport, the result of verifyTdxQuote, and nothing else.
+	objects := stdlib.ObjectsByVersion()
+	objects10 := maps.Clone(objects[ast.LibV10].Obj)
+	report, ok := objects10[tdxQuoteReportType]
+	require.True(t, ok)
+	assert.True(t, report.NotConstruct)
+	delete(objects10, tdxQuoteReportType)
+	assert.Equal(t, objects[ast.LibV9].Obj, objects10)
+	types := stdlib.DefaultTypes()
+	types10 := maps.Clone(types[ast.LibV10])
+	assert.Equal(t, stdlib.SimpleType{Type: tdxQuoteReportType}, types10[tdxQuoteReportType])
+	delete(types10, tdxQuoteReportType)
+	assert.Equal(t, types[ast.LibV9], types10)
+	vars := stdlib.Vars().Vars
+	require.Len(t, vars, int(ast.LibV10))
+	assert.Empty(t, vars[ast.LibV10-1].Append)
+	assert.Empty(t, vars[ast.LibV10-1].Remove)
+}
+
+func TestCompileV10ScriptsAsV9(t *testing.T) {
+	const src = `{-# STDLIB_VERSION %d #-}
+{-# CONTENT_TYPE DAPP #-}
+{-# SCRIPT_TYPE ACCOUNT #-}
+@Callable(i)
+func call() = {
+	let s = replaceAll("a-b-c", "-", "+")
+	let l = fillList(3, 0)
+	[StringEntry("s", s), IntegerEntry("n", size(l))]
+}
+@Verifier(tx)
+func verify() = match tx {
+	case c: CommitToGenerationTransaction => sigVerify(tx.bodyBytes, tx.proofs[0], tx.senderPublicKey)
+	case _ => lastBlock.height > 0
+}`
+	tree9, errs := CompileToTree(fmt.Sprintf(src, 9))
+	require.Empty(t, errs)
+	tree10, errs := CompileToTree(fmt.Sprintf(src, 10))
+	require.Empty(t, errs)
+	assert.Equal(t, ast.LibV10, tree10.LibVersion)
+	tree10.LibVersion = ast.LibV9
+	assert.Equal(t, tree9, tree10)
+}
+
+func TestValidateCertificateChainCompilesToNative902(t *testing.T) {
+	const src = `{-# STDLIB_VERSION %d #-}
+{-# CONTENT_TYPE EXPRESSION #-}
+{-# SCRIPT_TYPE ACCOUNT #-}
+%s([base58''], [], 0) == base58''`
+	tree, errs := CompileToTree(fmt.Sprintf(src, 9, "validateCertificateChain"))
+	require.Empty(t, errs)
+	eq, ok := tree.Verifier.(*ast.FunctionCallNode)
+	require.True(t, ok, "verifier is %T", tree.Verifier)
+	require.Len(t, eq.Arguments, 2)
+	call, ok := eq.Arguments[0].(*ast.FunctionCallNode)
+	require.True(t, ok, "first argument of '==' is %T", eq.Arguments[0])
+	assert.Equal(t, ast.NativeFunction("902"), call.Function)
+	assert.Len(t, call.Arguments, 3)
+
+	_, errs = CompileToTree(fmt.Sprintf(src, 9, "validateTDXCertificateChain"))
+	require.NotEmpty(t, errs, "the old name must not compile")
+	assert.Contains(t, errs[0].Error(), "Undefined function 'validateTDXCertificateChain")
+
+	_, errs = CompileToTree(fmt.Sprintf(src, 8, "validateCertificateChain"))
+	require.NotEmpty(t, errs, "the function must not exist before V9")
+	assert.Contains(t, errs[0].Error(), "Undefined function 'validateCertificateChain")
+}
+
+func TestMLDSAVerifyCompilesToNativeInV10Only(t *testing.T) {
+	const src = `{-# STDLIB_VERSION %d #-}
+{-# CONTENT_TYPE EXPRESSION #-}
+{-# SCRIPT_TYPE ACCOUNT #-}
+%s(base58'', base58'', base58'')`
+	for _, test := range []struct {
+		name string
+		id   string
+	}{
+		{"mlDsa44Verify", "904"},
+		{"mlDsa65Verify", "905"},
+		{"mlDsa87Verify", "906"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			tree, errs := CompileToTree(fmt.Sprintf(src, 10, test.name))
+			require.Empty(t, errs)
+			assert.Equal(t, ast.LibV10, tree.LibVersion)
+			call, ok := tree.Verifier.(*ast.FunctionCallNode)
+			require.True(t, ok, "verifier is %T", tree.Verifier)
+			assert.Equal(t, ast.NativeFunction(test.id), call.Function)
+			assert.Len(t, call.Arguments, 3)
+
+			_, errs = CompileToTree(fmt.Sprintf(src, 9, test.name))
+			require.NotEmpty(t, errs, "the function must not exist before V10")
+			assert.Contains(t, errs[0].Error(), "Undefined function '"+test.name)
+
+			const header = "{-# STDLIB_VERSION 10 #-}\n{-# CONTENT_TYPE EXPRESSION #-}\n{-# SCRIPT_TYPE ACCOUNT #-}\n"
+			for _, args := range []string{`base58'', "", base58''`, `base58'', base58''`} {
+				_, errs = CompileToTree(header + test.name + "(" + args + ")")
+				require.NotEmpty(t, errs, "%s(%s) must not compile", test.name, args)
+			}
+		})
+	}
+}
+
+const tdxQuoteReportType = "TdxQuoteReport"
+
+// TestTdxQuoteReportType checks the type that verifyTdxQuote returns. V10 scripts can name it in a type annotation
+// and in a match and read its six ByteVector fields, but cannot construct it, as Scala declares it with
+// hideConstructor. V9 does not know it.
+func TestTdxQuoteReportType(t *testing.T) {
+	const header = "{-# STDLIB_VERSION %d #-}\n{-# CONTENT_TYPE EXPRESSION #-}\n{-# SCRIPT_TYPE ACCOUNT #-}\n"
+	const call = "verifyTdxQuote(base16'', base16'', base16'', base16'', base16'', base16'', 0)"
+	const valid = `
+func measurements(r: TdxQuoteReport) = r.mrTd + r.rtmr0 + r.rtmr1 + r.rtmr2
+let report = ` + call + `
+let configId = match report {
+	case q: TdxQuoteReport => q.mrConfigId
+}
+func bytes(b: ByteVector) = b.size()
+measurements(report).size() == 192 && bytes(configId) == 48 && bytes(report.reportData) == 64`
+	tree, errs := CompileToTree(fmt.Sprintf(header, 10) + valid)
+	require.Empty(t, errs)
+	assert.Equal(t, ast.LibV10, tree.LibVersion)
+
+	for _, test := range []struct {
+		name    string
+		version int
+		src     string
+		err     string
+	}{
+		{"constructor", 10,
+			"TdxQuoteReport(base16'', base16'', base16'', base16'', base16'', base16'').mrTd == base16''",
+			"Undefined function 'TdxQuoteReport(ByteVector, ByteVector, ByteVector, ByteVector, ByteVector, " +
+				"ByteVector)'"},
+		{"unknown field", 10, call + ".rtmr3 == base16''", "Type 'TdxQuoteReport' has not filed 'rtmr3'"},
+		{"field type", 10, call + ".mrTd == 1", "Unexpected type, required 'ByteVector', but 'Int' found"},
+		{"type in V9", 9, "func f(r: TdxQuoteReport) = r.mrTd\ntrue", "Undefined type 'TdxQuoteReport'"},
+		{"match in V9", 9, "match 1 {\n\tcase q: TdxQuoteReport => true\n\tcase _ => false\n}",
+			"Undefined type 'TdxQuoteReport'"},
+		{"function in V9", 9, call + ".mrTd == base16''", "Undefined function 'verifyTdxQuote"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, cErrs := CompileToTree(fmt.Sprintf(header, test.version) + test.src)
+			require.NotEmpty(t, cErrs)
+			assert.Contains(t, cErrs[0].Error(), test.err)
+		})
+	}
+}
+
+func TestTdxFunctionsCompileToNativeInV10Only(t *testing.T) {
+	const header = "{-# STDLIB_VERSION %d #-}\n{-# CONTENT_TYPE EXPRESSION #-}\n{-# SCRIPT_TYPE ACCOUNT #-}\n"
+	for _, test := range []struct {
+		name string
+		id   string
+		call string
+		bad  string
+	}{
+		{"tdxQuoteCollateralKeys", "907", "tdxQuoteCollateralKeys(base16'', base16'', base16'', 0)._2 == \"\"",
+			"tdxQuoteCollateralKeys(base16'', base16'', base16'', base16'')._2 == \"\""},
+		{"verifyTdxQuote", "908", "verifyTdxQuote(base16'', base16'', base16'', base16'', base16'', base16'', 0)" +
+			".mrTd == base16''",
+			"verifyTdxQuote(base16'', base16'', base16'', base16'', base16'', 0).mrTd == base16''"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			tree, errs := CompileToTree(fmt.Sprintf(header, 10) + test.call)
+			require.Empty(t, errs)
+			eq, ok := tree.Verifier.(*ast.FunctionCallNode)
+			require.True(t, ok, "verifier is %T", tree.Verifier)
+			getter, ok := eq.Arguments[0].(*ast.PropertyNode)
+			require.True(t, ok, "first argument of '==' is %T", eq.Arguments[0])
+			call, ok := getter.Object.(*ast.FunctionCallNode)
+			require.True(t, ok, "object of the getter is %T", getter.Object)
+			assert.Equal(t, ast.NativeFunction(test.id), call.Function)
+
+			_, errs = CompileToTree(fmt.Sprintf(header, 10) + test.bad)
+			require.NotEmpty(t, errs, "wrong arguments must not compile")
+			assert.Contains(t, errs[0].Error(), "Undefined function '"+test.name)
+
+			_, errs = CompileToTree(fmt.Sprintf(header, 9) + test.call)
+			require.NotEmpty(t, errs, "the function must not exist before V10")
+			assert.Contains(t, errs[0].Error(), "Undefined function '"+test.name)
+		})
+	}
+}
+
+// TestCompileErrorsInsideGettersAndCases checks that an object or a case type that fails to compile gives an error,
+// not a panic.
+func TestCompileErrorsInsideGettersAndCases(t *testing.T) {
+	const header = "{-# STDLIB_VERSION 10 #-}\n{-# CONTENT_TYPE EXPRESSION #-}\n{-# SCRIPT_TYPE ACCOUNT #-}\n"
+	for _, test := range []struct {
+		src string
+		err string
+	}{
+		{"foo().bar == 1", "Undefined function 'foo()'"},
+		{"undefinedVariable.bar == 1", "Variable 'undefinedVariable' doesn't exist"},
+		{"match 1 {\n\tcase x: Foo => true\n\tcase _ => false\n}", "Undefined type 'Foo'"},
+		{"match 1 {\n\tcase x: Int|Foo => true\n\tcase _ => false\n}", "Undefined type 'Foo'"},
+	} {
+		t.Run(test.src, func(t *testing.T) {
+			_, errs := CompileToTree(header + test.src)
+			require.NotEmpty(t, errs)
+			assert.Contains(t, errs[0].Error(), test.err)
+		})
+	}
 }

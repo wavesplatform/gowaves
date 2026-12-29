@@ -192,7 +192,7 @@ func (a *scriptCaller) callAssetScriptCommon(
 			return nil, aiErr
 		}
 		env.SetThisFromAssetInfo(ai)
-	case ast.LibV4, ast.LibV5, ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9:
+	case ast.LibV4, ast.LibV5, ast.LibV6, ast.LibV7, ast.LibV8, ast.LibV9, ast.LibV10:
 		ai, aiErr := a.state.NewestFullAssetInfo(assetID)
 		if aiErr != nil {
 			return nil, aiErr

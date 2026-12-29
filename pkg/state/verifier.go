@@ -43,14 +43,15 @@ func (ch *verifierChans) closeAndWait() error {
 }
 
 type verifyTask struct {
-	taskType     verifyTaskType
-	parentID     proto.BlockID
-	block        *proto.Block
-	tx           proto.Transaction
-	checkTxSig   bool
-	checkOrder1  bool
-	checkOrder2  bool
-	checkVersion bool
+	taskType        verifyTaskType
+	parentID        proto.BlockID
+	block           *proto.Block
+	tx              proto.Transaction
+	checkTxSig      bool
+	checkOrder1     bool
+	checkOrder2     bool
+	checkVersion    bool
+	rideV6Activated bool // Must be set for transactions, weak public keys are denied if it is true.
 }
 
 type selfVerifier interface {
@@ -90,7 +91,22 @@ var ( // compile-time interface checks
 	_ selfVerifier   = (*proto.CommitToGenerationWithProofs)(nil)
 )
 
-func verifyTransactionSignature(sv selfVerifier, scheme proto.Scheme) error {
+// checkWeakPublicKey denies weak public keys after the activation of Ride V6, because anyone can make a signature
+// for them. It must be called wherever a signature of a transaction or of an order is verified. The keys can't be
+// denied before the activation, there are transactions with them in the history of MainNet.
+func checkWeakPublicKey(pk crypto.PublicKey, rideV6Activated bool) error {
+	if rideV6Activated && crypto.IsWeakPublicKey(pk) {
+		return errs.NewTxValidationError(fmt.Sprintf("weak public key '%s' is not allowed", pk.String()))
+	}
+	return nil
+}
+
+func verifyTransactionSignature(sv selfVerifier, scheme proto.Scheme, rideV6Activated bool) error {
+	if _, isPayment := sv.(*proto.Payment); !isPayment { // Scala node never checks the key of Payment.
+		if err := checkWeakPublicKey(sv.GetSenderPK(), rideV6Activated); err != nil {
+			return errs.Extend(err, fmt.Sprintf("%s signature verification failed", sv.GetType().String()))
+		}
+	}
 	if ok, err := sv.Verify(scheme, sv.GetSenderPK()); !ok {
 		if err != nil {
 			return errs.Extend(err, fmt.Sprintf("%s signature verification failed", sv.GetType().String()))
@@ -101,19 +117,23 @@ func verifyTransactionSignature(sv selfVerifier, scheme proto.Scheme) error {
 }
 
 func checkTx(
-	tx proto.Transaction, checkTxSig, checkOrder1, checkOrder2 bool, params proto.TransactionValidationParams,
+	tx proto.Transaction, checkTxSig, checkOrder1, checkOrder2, rideV6Activated bool,
+	params proto.TransactionValidationParams,
 ) error {
 	if _, err := tx.Validate(params); err != nil {
 		return errs.Extend(err, "invalid tx data")
 	}
-	if !checkTxSig {
+	// Exchange must be handled before the return below. It also has signatures of the senders of the orders, and a script
+	// of the matcher replaces only the check of the matcher's signature.
+	if exchange, ok := tx.(proto.Exchange); ok {
+		return verifyExchangeTransaction(exchange, params.Scheme, checkTxSig, checkOrder1, checkOrder2, rideV6Activated)
+	}
+	if !checkTxSig { // The only signature is the sender's one, and the script of the sender is run instead of its check.
 		return nil
 	}
 	switch t := tx.(type) {
 	case *proto.Genesis:
 		return nil
-	case proto.Exchange: // special case for ExchangeTransaction
-		return verifyExchangeTransaction(t, params.Scheme, checkOrder1, checkOrder2)
 	case *proto.EthereumTransaction:
 		if _, err := t.Verify(); err != nil {
 			return errs.NewTxValidationError(fmt.Sprintf(
@@ -121,32 +141,59 @@ func checkTx(
 			))
 		}
 	case selfVerifier:
-		return verifyTransactionSignature(t, params.Scheme)
+		return verifyTransactionSignature(t, params.Scheme, rideV6Activated)
 	default:
 		return errors.New("unknown transaction type")
 	}
 	return nil
 }
 
-func verifyExchangeTransaction(tx proto.Exchange, sch proto.Scheme, chOrd1, chOrd2 bool) error {
-	if ok, err := tx.Verify(sch, tx.GetSenderPK()); err != nil {
-		return errs.Extend(err, "Exchange transaction signature verification failed")
-	} else if !ok {
-		return errs.NewTxValidationError("Exchange tx signature verification failed")
+// verifyExchangeTransaction verifies the signature of the matcher if chTx is true, and the signatures of the first and
+// the second orders if chOrd1 and chOrd2 are true. The flags don't depend on each other, each one is false only if
+// the account that made the signature has a verifier script.
+func verifyExchangeTransaction(
+	tx proto.Exchange, sch proto.Scheme, chTx, chOrd1, chOrd2, rideV6Activated bool,
+) error {
+	if chTx {
+		if err := checkWeakPublicKey(tx.GetSenderPK(), rideV6Activated); err != nil {
+			return errs.Extend(err, "Exchange transaction signature verification failed")
+		}
+		if ok, err := tx.Verify(sch, tx.GetSenderPK()); err != nil {
+			return errs.Extend(err, "Exchange transaction signature verification failed")
+		} else if !ok {
+			return errs.NewTxValidationError("Exchange tx signature verification failed")
+		}
 	}
 	if chOrd1 {
-		if ok, err := tx.GetOrder1().Verify(sch); err != nil {
+		if err := verifyOrderSignature(tx.GetOrder1(), sch, rideV6Activated); err != nil {
 			return errs.Extend(err, "first Order signature verification failed")
-		} else if !ok {
-			return errs.NewTxValidationError("first Order signature verification failed")
 		}
 	}
 	if chOrd2 {
-		if ok, err := tx.GetOrder2().Verify(sch); err != nil {
+		if err := verifyOrderSignature(tx.GetOrder2(), sch, rideV6Activated); err != nil {
 			return errs.Extend(err, "second Order signature verification failed")
-		} else if !ok {
-			return errs.NewTxValidationError("second Order signature verification failed")
 		}
+	}
+	return nil
+}
+
+func verifyOrderSignature(order proto.Order, scheme proto.Scheme, rideV6Activated bool) error {
+	// The sender of an Ethereum order has a public key of another kind, which can't be weak.
+	if _, isEthereumOrder := order.(*proto.EthereumOrderV4); !isEthereumOrder {
+		pk, err := crypto.NewPublicKeyFromBytes(order.GetSenderPKBytes())
+		if err != nil {
+			return errors.Wrap(err, "failed to get sender public key of order")
+		}
+		if wkErr := checkWeakPublicKey(pk, rideV6Activated); wkErr != nil {
+			return wkErr
+		}
+	}
+	ok, err := order.Verify(scheme)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errs.NewTxValidationError("invalid signature")
 	}
 	return nil
 }
@@ -183,7 +230,8 @@ func handleTask(task *verifyTask, scheme proto.Scheme) error {
 		}
 	case verifyTx:
 		params := proto.TransactionValidationParams{Scheme: scheme, CheckVersion: task.checkVersion}
-		if err := checkTx(task.tx, task.checkTxSig, task.checkOrder1, task.checkOrder2, params); err != nil {
+		err := checkTx(task.tx, task.checkTxSig, task.checkOrder1, task.checkOrder2, task.rideV6Activated, params)
+		if err != nil {
 			txID, txIdErr := task.tx.GetID(scheme)
 			if txIdErr != nil {
 				return errors.Wrap(txIdErr, "failed to get transaction ID")

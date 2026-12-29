@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"log"
+	"maps"
 	"math/big"
 	"os"
 	"testing"
@@ -437,6 +438,7 @@ func (s *testStorageObjects) fullRollbackBlockClearCache(t *testing.T, blockID p
 	err = s.entities.scriptsStorage.clearCache()
 	assert.NoError(t, err)
 	s.entities.features.clearCache()
+	s.entities.commitments.clearCache()
 	s.flush(t)
 }
 
@@ -605,6 +607,43 @@ func (s *testStorageObjects) activateFeature(t *testing.T, featureID int16) {
 	s.addBlock(t, blockID0)
 	s.activateFeatureWithBlock(t, featureID, blockID0)
 	s.flush(t)
+}
+
+// markFeaturesImplemented lets tests activate features that are not implemented yet.
+// See markImplemented.
+func (s *testStorageObjects) markFeaturesImplemented(t testing.TB, featureIDs ...settings.Feature) {
+	markImplemented(t, s.entities.features, featureIDs...)
+}
+
+// markImplemented replaces the defined features info of the storage with a copy in which the given features are
+// marked as implemented. The global settings.FeaturesInfo is never modified.
+// The test fails if a given feature is already implemented: such a feature needs no marking, and the stale call
+// has to be dropped once the feature becomes implemented.
+func markImplemented(t testing.TB, state featuresState, featureIDs ...settings.Feature) {
+	f, ok := state.(*features)
+	require.True(t, ok, "unexpected features storage type %T", state)
+	info := maps.Clone(f.definedFeaturesInfo)
+	for _, id := range featureIDs {
+		require.Falsef(t, settings.FeaturesInfo[id].Implemented, "feature %d is already implemented", id)
+		fi := info[id]
+		fi.Implemented = true
+		info[id] = fi
+	}
+	f.definedFeaturesInfo = info
+}
+
+// activateUnimplementedFeature activates a feature that is not implemented yet without stopping the test.
+func (s *testStorageObjects) activateUnimplementedFeature(t *testing.T, featureID settings.Feature) {
+	s.markFeaturesImplemented(t, featureID)
+	s.activateFeature(t, int16(featureID))
+}
+
+// activateAnyFeature activates the feature, marking it as implemented first if it is not implemented yet.
+func (s *testStorageObjects) activateAnyFeature(t *testing.T, featureID settings.Feature) {
+	if !settings.FeaturesInfo[featureID].Implemented {
+		s.markFeaturesImplemented(t, featureID)
+	}
+	s.activateFeature(t, int16(featureID))
 }
 
 func (s *testStorageObjects) activateSponsorship(t *testing.T) {

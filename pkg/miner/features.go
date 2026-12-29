@@ -1,6 +1,7 @@
 package miner
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -11,12 +12,15 @@ import (
 
 type Features []settings.Feature
 
+// FeaturesToInt16 converts features to block feature votes: sorted ascending and without duplicates,
+// as required for protobuf blocks by the Finality Improvements rules (see Scala `Validators.validateBlock`).
 func FeaturesToInt16(a []settings.Feature) []int16 {
-	var out []int16
+	out := make([]int16, 0, len(a))
 	for _, v := range a {
 		out = append(out, int16(v))
 	}
-	return out
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 func ParseVoteFeatures(s string) (Features, error) {

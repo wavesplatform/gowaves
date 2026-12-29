@@ -152,6 +152,12 @@ func (a *ThreadSafeReadWrapper) VotesNumAtHeight(featureID int16, height proto.H
 	return a.s.VotesNumAtHeight(featureID, height)
 }
 
+func (a *ThreadSafeReadWrapper) VotesForFeatureElection(height proto.Height) (uint64, error) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.s.VotesForFeatureElection(height)
+}
+
 func (a *ThreadSafeReadWrapper) IsActivated(featureID int16) (bool, error) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
@@ -162,6 +168,12 @@ func (a *ThreadSafeReadWrapper) IsActiveAtHeight(featureID int16, height proto.H
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.s.IsActiveAtHeight(featureID, height)
+}
+
+func (a *ThreadSafeReadWrapper) IsProvenInferenceActiveAtHeight(height proto.Height) (bool, error) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.s.IsProvenInferenceActiveAtHeight(height)
 }
 
 func (a *ThreadSafeReadWrapper) ActivationHeight(featureID int16) (proto.Height, error) {

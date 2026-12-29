@@ -3,6 +3,7 @@ package state
 import (
 	"bytes"
 	"encoding/binary"
+	"slices"
 	"sync"
 
 	"github.com/pkg/errors"
@@ -564,6 +565,17 @@ func (hr *historyRecord) topEntry() (historyEntry, error) {
 	return hr.entries[len(hr.entries)-1], nil
 }
 
+// entryAtBlockNum returns the entry that was the top one after the block with the given number.
+// The result is not ok if the first entry was added later.
+func (hr *historyRecord) entryAtBlockNum(blockNum uint32) (historyEntry, bool) {
+	for _, entry := range slices.Backward(hr.entries) {
+		if entry.blockNum <= blockNum {
+			return entry, true
+		}
+	}
+	return historyEntry{}, false
+}
+
 type topEntryIterator struct {
 	dbIter keyvalue.Iterator
 	fmt    *historyFormatter
@@ -901,14 +913,10 @@ func (hs *historyStorage) blockOfTheTopEntry(key []byte) (proto.BlockID, error) 
 	return hs.stateDB.blockNumToId(entry.blockNum)
 }
 
-type entryNumsCmp func(uint32, uint32) bool
-
-func (hs *historyStorage) entryDataWithHeightFilter(
-	key []byte,
-	limitHeight uint64,
-	cmp entryNumsCmp,
-) ([]byte, error) {
-	limitBlockNum, err := hs.stateDB.blockNumByHeight(limitHeight)
+// entryDataAtHeight returns the data of the entry that was the top one after the block at the given height according to
+// the flushed state. The data is nil if the first entry was added later.
+func (hs *historyStorage) entryDataAtHeight(key []byte, height uint64) ([]byte, error) {
+	blockNum, err := hs.stateDB.blockNumByHeight(height)
 	if err != nil {
 		return nil, err
 	}
@@ -916,22 +924,8 @@ func (hs *historyStorage) entryDataWithHeightFilter(
 	if err != nil {
 		return nil, err
 	}
-	var res historyEntry
-	for _, entry := range history.entries {
-		if cmp(entry.blockNum, limitBlockNum) {
-			res = entry
-		} else {
-			break
-		}
-	}
-	return res.data, nil
-}
-
-func (hs *historyStorage) entryDataAtHeight(key []byte, height uint64) ([]byte, error) {
-	cmp := func(entryNum, limitNum uint32) bool {
-		return entryNum <= limitNum
-	}
-	return hs.entryDataWithHeightFilter(key, height, cmp)
+	entry, _ := history.entryAtBlockNum(blockNum) // The data of the zero entry is nil.
+	return entry.data, nil
 }
 
 // blockRangeEntries() returns list of entries corresponding to given block interval.

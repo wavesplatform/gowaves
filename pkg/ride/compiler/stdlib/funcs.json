@@ -2708,7 +2708,7 @@
             "id": "609"
           }
         ],
-        "validateTDXCertificateChain": [
+        "validateCertificateChain": [
           {
             "arguments": [
               "List[ByteVector]",
@@ -2728,6 +2728,151 @@
             ],
             "return_type": "Boolean",
             "id": "903"
+          }
+        ]
+      },
+      "remove": []
+    },
+    {
+      "new": {
+        "mlDsa44Verify": [
+          {
+            "arguments": [
+              "ByteVector",
+              "ByteVector",
+              "ByteVector"
+            ],
+            "return_type": "Boolean",
+            "id": "904"
+          }
+        ],
+        "mlDsa65Verify": [
+          {
+            "arguments": [
+              "ByteVector",
+              "ByteVector",
+              "ByteVector"
+            ],
+            "return_type": "Boolean",
+            "id": "905"
+          }
+        ],
+        "mlDsa87Verify": [
+          {
+            "arguments": [
+              "ByteVector",
+              "ByteVector",
+              "ByteVector"
+            ],
+            "return_type": "Boolean",
+            "id": "906"
+          }
+        ],
+        "ed25519Verify": [
+          {
+            "arguments": [
+              "ByteVector",
+              "ByteVector",
+              "ByteVector"
+            ],
+            "return_type": "Boolean",
+            "id": "909"
+          }
+        ],
+        "parseDstackMrConfig": [
+          {
+            "arguments": [
+              "ByteVector"
+            ],
+            "return_type": "(ByteVector, ByteVector)",
+            "id": "910"
+          }
+        ],
+        "validateX509Crl": [
+          {
+            "arguments": [
+              "ByteVector",
+              "ByteVector",
+              "Int"
+            ],
+            "return_type": "(BigInt, Int, Int)",
+            "id": "911"
+          }
+        ],
+        "dcapIssuerRole": [
+          {
+            "arguments": [
+              "ByteVector"
+            ],
+            "return_type": "String",
+            "id": "912"
+          }
+        ],
+        "parseDcapCollateralMetadata": [
+          {
+            "arguments": [
+              "Int",
+              "ByteVector"
+            ],
+            "return_type": "(ByteVector, Int, Int, Int)",
+            "id": "913"
+          }
+        ],
+        "validateCertificateChainOffline": [
+          {
+            "arguments": [
+              "List[ByteVector]",
+              "List[ByteVector]",
+              "Int"
+            ],
+            "return_type": "ByteVector",
+            "id": "914"
+          }
+        ],
+        "tdxQuoteCollateralKeys": [
+          {
+            "arguments": [
+              "ByteVector",
+              "ByteVector",
+              "ByteVector",
+              "Int"
+            ],
+            "return_type": "(ByteVector, String, ByteVector)",
+            "id": "907"
+          }
+        ],
+        "verifyTdxQuote": [
+          {
+            "arguments": [
+              "ByteVector",
+              "ByteVector",
+              "ByteVector",
+              "ByteVector",
+              "ByteVector",
+              "ByteVector",
+              "Int"
+            ],
+            "return_type": "TdxQuoteReport",
+            "id": "908"
+          }
+        ],
+        "generationPeriod": [
+          {
+            "arguments": [
+              "Int"
+            ],
+            "return_type": "(Int, Int)|Unit",
+            "id": "1010"
+          }
+        ],
+        "isCommittedGenerator": [
+          {
+            "arguments": [
+              "Address",
+              "Int"
+            ],
+            "return_type": "Boolean",
+            "id": "1011"
           }
         ]
       },

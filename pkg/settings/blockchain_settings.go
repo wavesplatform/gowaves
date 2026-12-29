@@ -108,8 +108,15 @@ type FunctionalitySettings struct {
 
 	GenerationPeriod uint64 `json:"generation_period"`
 	MaxEndorsements  int    `json:"max_endorsements"`
+
+	// HearthRegistryAddress is the account whose data entries hold the work recorded for Work Boost, a part of the
+	// ProvenInference feature.
+	// Without the address Work Boost has no effect, the other parts of the feature do not depend on it.
+	HearthRegistryAddress *proto.WavesAddress `json:"hearth_registry_address,omitempty"`
 }
 
+// VotesForFeatureElection returns the configured voting threshold. From the activation of feature 27 "Proven Inference"
+// it is only the upper limit. Use the method of the state with the same name to get the effective threshold.
 func (f *FunctionalitySettings) VotesForFeatureElection(height uint64) uint64 {
 	if height > f.DoubleFeaturesPeriodsAfterHeight {
 		return f.VotesForFeatureActivation * 2
@@ -124,6 +131,13 @@ func (f *FunctionalitySettings) ActivationWindowSize(height uint64) uint64 {
 	} else {
 		return f.FeaturesVotingPeriod
 	}
+}
+
+// FeatureActivationHeight returns the height at which a feature approved at the given height is activated.
+// The delay is the size of the voting window at the approval height, so a feature approved in the last window before
+// the doubling waits for one window of the old size. See Scala RocksDBWriter.doAppend.
+func (f *FunctionalitySettings) FeatureActivationHeight(approvalHeight uint64) uint64 {
+	return approvalHeight + f.ActivationWindowSize(approvalHeight)
 }
 
 func (f *FunctionalitySettings) CanReissueNonReissueablePeriod(currentTimestamp uint64) bool {
@@ -229,6 +243,11 @@ func (s *BlockchainSettings) validate() error {
 	}
 	if s.BlockRewardTermAfter20 < s.BlockRewardVotingPeriod {
 		return errors.New("'block_reward_term_after_20' cannot be greater than 'block_reward_voting_period'")
+	}
+	if a := s.HearthRegistryAddress; a != nil {
+		if _, err := a.Valid(s.AddressSchemeCharacter); err != nil {
+			return errors.Wrap(err, "invalid 'hearth_registry_address'")
+		}
 	}
 	return nil
 }

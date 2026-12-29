@@ -12,6 +12,7 @@ import (
 	"math"
 	"math/big"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/wavesplatform/gowaves/pkg/crypto"
+	"github.com/wavesplatform/gowaves/pkg/crypto/cryptotest"
 	"github.com/wavesplatform/gowaves/pkg/keyvalue"
 	"github.com/wavesplatform/gowaves/pkg/proto"
 	"github.com/wavesplatform/gowaves/pkg/proto/ethabi"
@@ -613,6 +615,35 @@ func TestSigVerify(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, test.r, r)
 		}
+	}
+}
+
+// TestSigVerifyAcceptsWeakPublicKeys checks that the function doesn't reject weak public keys, as in the Scala node.
+// If it did, the results of scripts would differ.
+func TestSigVerifyAcceptsWeakPublicKeys(t *testing.T) {
+	msg := []byte("message that nobody signed")
+	pk := crypto.PublicKey{} // The key of zeros is a weak one.
+	require.True(t, crypto.IsWeakPublicKey(pk))
+	sig := cryptotest.ForgeWeakKeySignature(t, pk, msg)
+	for _, test := range []struct {
+		name string
+		f    func(environment, ...rideType) (rideType, error)
+	}{
+		{"sigVerify", sigVerify},
+		{"sigVerify_8", sigVerify_8},
+		{"sigVerify_16", sigVerify_16},
+		{"sigVerify_32", sigVerify_32},
+		{"sigVerify_64", sigVerify_64},
+		{"sigVerify_128", sigVerify_128},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			te := NewMockEnvironment(t)
+			te.EXPECT().checkMessageLength(mock.Anything).Return(true).Maybe()
+			te.EXPECT().libVersion().Return(ast.LibV6, nil).Maybe()
+			r, err := test.f(te, rideByteVector(msg), rideByteVector(sig.Bytes()), rideByteVector(pk.Bytes()))
+			require.NoError(t, err)
+			assert.Equal(t, rideBoolean(true), r)
+		})
 	}
 }
 
@@ -1960,13 +1991,13 @@ func TestValidateTDXCertificateChainNative(t *testing.T) {
 			"Invalid Timestamp",
 			[]rideType{validCertificates, validCRLs, invalidTS},
 			rideUnit{},
-			"validateCertChain: failed to verify revocation list: inactive CRL",
+			"validateCertChain: failed to verify certificate chain: x509: certificate has expired or is not yet valid",
 		},
 	} {
 		t.Run(fmt.Sprintf("#%d: %s", i+1, test.name), func(t *testing.T) {
 			r, err := validateCertChain(nil, test.args...)
 			if test.err != "" {
-				assert.EqualError(t, err, test.err)
+				assert.ErrorContains(t, err, test.err)
 			} else {
 				require.NoError(t, err)
 				res, ok := r.(rideByteVector)
@@ -1982,7 +2013,7 @@ func TestValidateTDXCertificateChainRide(t *testing.T) {
 			{-# STDLIB_VERSION 9 #-}
 			{-# CONTENT_TYPE EXPRESSION #-}
 			{-# SCRIPT_TYPE ACCOUNT #-}
-			let cert = validateTDXCertificateChain([base64'%s', base64'%s', base64'%s'], [base64'%s', base64'%s'], %d)
+			let cert = validateCertificateChain([base64'%s', base64'%s', base64'%s'], [base64'%s', base64'%s'], %d)
 			cert == base64'%s'`
 	const complexityLimit = 600
 	const expectedComplexity = 49
@@ -2024,7 +2055,7 @@ func TestValidateTDXCertificateChainRide(t *testing.T) {
 			[]string{validCRLs[0], validCRLs[1]},
 			int(invalidTS),
 			false,
-			"validateCertChain: failed to verify revocation list: inactive CRL",
+			"validateCertChain: failed to verify certificate chain: x509: certificate has expired or is not yet valid",
 		},
 	} {
 		t.Run(fmt.Sprintf("#%d: %s", i+1, test.name), func(t *testing.T) {
@@ -2050,6 +2081,90 @@ func TestValidateTDXCertificateChainRide(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, expectedComplexity, env.complexityCalculator().complexity())
 			assert.Equal(t, test.res, res.Result())
+		})
+	}
+}
+
+// sgxTimestamp is the reference timestamp of the Intel SGX fixtures taken from Scala SgxCertificateSmokeTest.
+const sgxTimestamp = rideInt(1769499118300)
+
+func readSGXFixture(t testing.TB, name string) []byte {
+	d, err := os.ReadFile("../crypto/testdata/" + name)
+	require.NoError(t, err)
+	return d
+}
+
+func sgxFixtureList(t testing.TB, names ...string) rideList {
+	r := make(rideList, len(names))
+	for i, n := range names {
+		r[i] = rideByteVector(readSGXFixture(t, n))
+	}
+	return r
+}
+
+// TestValidateSGXCertificateChainNative mirrors the cases of Scala SgxCertificateSmokeTest.
+func TestValidateSGXCertificateChainNative(t *testing.T) {
+	chain := sgxFixtureList(t, "sgx-cert.bin", "platform-cert.bin", "root-cert.bin")
+	crls := sgxFixtureList(t, "IntelSGXRootCA.der", "pckcrl")
+	pk := extractPublicKeyBytesFromCertificate(t, base64.StdEncoding.EncodeToString(readSGXFixture(t, "sgx-cert.bin")))
+	replaced := func(l rideList, i int, v rideType) rideList {
+		r := slices.Clone(l)
+		r[i] = v
+		return r
+	}
+	pckCRL := readSGXFixture(t, "pckcrl")
+	pckCRL[len(pckCRL)-1] ^= 1
+	staleCRLTS := rideInt(time.Date(2026, time.March, 1, 0, 0, 0, 0, time.UTC).UnixMilli())
+
+	t.Run("valid chain verifies QE report", func(t *testing.T) {
+		r, err := validateCertChain(nil, chain, crls, sgxTimestamp)
+		require.NoError(t, err)
+		require.Equal(t, pk, r)
+		ok, err := secP256Verify(nil,
+			rideByteVector(readSGXFixture(t, "qe-report.bin")),
+			rideByteVector(readSGXFixture(t, "qe-report.sig.bin")),
+			r,
+		)
+		require.NoError(t, err)
+		assert.Equal(t, rideBoolean(true), ok)
+	})
+	for _, test := range []struct {
+		name  string
+		certs rideList
+		crls  rideList
+		ts    rideInt
+		err   string
+	}{
+		{"untrusted SGX intermediate as root", chain[:2], crls[1:], sgxTimestamp,
+			"validateCertChain: certificate chain must end at the Intel SGX Root CA"},
+		{"Intel SGX root without a leaf", chain[2:], rideList{}, sgxTimestamp,
+			"validateCertChain: certificates chain must contain at least two certificates"},
+		{"RSA-PSS certificate", replaced(chain, 0, rideByteVector(readSGXFixture(t, "rsa-pss-cert.der"))), crls,
+			sgxTimestamp, "validateCertChain: certificate signatures must use ECDSA with SHA-256"},
+		{"RSA CRL", chain, replaced(crls, 1, rideByteVector(readSGXFixture(t, "rsa-crl.der"))), sgxTimestamp,
+			"validateCertChain: CRL signatures must use ECDSA with SHA-256"},
+		{"malformed SGX certificate", replaced(chain, 0, rideByteVector{}), crls, sgxTimestamp,
+			"validateCertChain: failed to parse certificate"},
+		{"timestamp before validity period", chain, crls, 0,
+			"validateCertChain: failed to verify certificate chain: x509: certificate has expired or is not yet valid"},
+		{"timestamp after expiry", chain, crls, 2000000000000,
+			"validateCertChain: failed to verify certificate chain: x509: certificate has expired or is not yet valid"},
+		{"stale CRL", chain, crls, staleCRLTS, "validateCertChain: could not determine revocation status"},
+		{"corrupted CRL", chain, replaced(crls, 1, rideByteVector(pckCRL)), sgxTimestamp,
+			"validateCertChain: could not determine revocation status"},
+		// Not in the Scala smoke test: Java PKIX needs a CRL of each certificate's own issuer.
+		{"root CRL in place of PCK CRL", chain, replaced(crls, 1, crls[0]), sgxTimestamp,
+			"validateCertChain: could not determine revocation status"},
+		{"too many certificates", append(slices.Clone(chain), chain[2], chain[2], chain[2]),
+			append(slices.Clone(crls), crls[0], crls[0], crls[0]), sgxTimestamp,
+			"validateCertChain: certificates chain must not contain more than 5 certificates"},
+		{"CRL count mismatch", chain, crls[:1], sgxTimestamp,
+			"validateCertChain: CRL size must be one less than certificates chain size"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			r, err := validateCertChain(nil, test.certs, test.crls, test.ts)
+			require.ErrorContains(t, err, test.err)
+			assert.Nil(t, r)
 		})
 	}
 }

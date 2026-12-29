@@ -1062,14 +1062,14 @@ func (a *NodeApi) transactionsSignCommitToGeneration(req signCommit) (*proto.Com
 	if err != nil {
 		return nil, apiErrs.NewBadRequestError(errors.Wrap(err, "invalid timestamp"))
 	}
+	height, retrieveErr := a.state.Height()
+	if retrieveErr != nil {
+		return nil, errors.Wrap(retrieveErr, "failed to get height")
+	}
 	var periodStart uint32
 	if req.GenerationPeriodStart != nil {
 		periodStart = *req.GenerationPeriodStart
 	} else {
-		height, retrieveErr := a.state.Height()
-		if retrieveErr != nil {
-			return nil, errors.Wrap(retrieveErr, "failed to get height")
-		}
 		activationH, actErr := a.state.ActivationHeight(int16(settings.DeterministicFinality))
 		if actErr != nil {
 			return nil, errors.Wrap(actErr, "failed to get DF activation height")
@@ -1089,7 +1089,17 @@ func (a *NodeApi) transactionsSignCommitToGeneration(req signCommit) (*proto.Com
 	if err != nil {
 		return nil, apiErrs.NewBadRequestError(errors.Wrap(err, "failed to find endorser public key by generator public key"))
 	}
-	_, commitmentSignature, popErr := bls.ProvePoP(blsSecretKey, blsPublicKey, periodStart)
+	// The transaction is expected in the next block, so the form of the proof of possession is selected by the
+	// Finality Improvements rules at the next height, as Scala's `TransactionsApiRoute.popSenderBound` does.
+	senderBound, piErr := a.state.IsProvenInferenceActiveAtHeight(height + 1)
+	if piErr != nil {
+		return nil, errors.Wrap(piErr, "failed to check Proven Inference activation")
+	}
+	var popSender *crypto.PublicKey
+	if senderBound {
+		popSender = &senderPK
+	}
+	_, commitmentSignature, popErr := bls.ProvePoP(blsSecretKey, blsPublicKey, periodStart, popSender)
 	if popErr != nil {
 		return nil, errors.Wrap(popErr, "failed to create proof of possession for commitment")
 	}

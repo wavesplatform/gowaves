@@ -174,7 +174,7 @@ func TestRideCommitToGenerationTransactionConstruction(t *testing.T) {
 	require.NoError(t, err)
 	blsPK, err := blsSK.PublicKey()
 	require.NoError(t, err)
-	_, sig, err := bls.ProvePoP(blsSK, blsPK, genPeriodStart)
+	_, sig, err := bls.ProvePoP(blsSK, blsPK, genPeriodStart, nil)
 	require.NoError(t, err)
 	tx := proto.NewUnsignedCommitToGenerationWithProofs(txVersion, acc.pk, genPeriodStart, blsPK, sig, txFee, timestamp)
 	err = tx.Sign(scheme, acc.sk)

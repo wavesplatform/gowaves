@@ -100,6 +100,78 @@ func (_c *MockEnrichedSmartState_AddingBlockHeight_Call) RunAndReturn(run func()
 	return _c
 }
 
+// BoostNewestGeneratingBalance provides a mock function for the type MockEnrichedSmartState
+func (_mock *MockEnrichedSmartState) BoostNewestGeneratingBalance(id proto.AddressID, balance uint64, changed ChangedDataEntryGetter) (uint64, error) {
+	ret := _mock.Called(id, balance, changed)
+
+	if len(ret) == 0 {
+		panic("no return value specified for BoostNewestGeneratingBalance")
+	}
+
+	var r0 uint64
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(proto.AddressID, uint64, ChangedDataEntryGetter) (uint64, error)); ok {
+		return returnFunc(id, balance, changed)
+	}
+	if returnFunc, ok := ret.Get(0).(func(proto.AddressID, uint64, ChangedDataEntryGetter) uint64); ok {
+		r0 = returnFunc(id, balance, changed)
+	} else {
+		r0 = ret.Get(0).(uint64)
+	}
+	if returnFunc, ok := ret.Get(1).(func(proto.AddressID, uint64, ChangedDataEntryGetter) error); ok {
+		r1 = returnFunc(id, balance, changed)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockEnrichedSmartState_BoostNewestGeneratingBalance_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'BoostNewestGeneratingBalance'
+type MockEnrichedSmartState_BoostNewestGeneratingBalance_Call struct {
+	*mock.Call
+}
+
+// BoostNewestGeneratingBalance is a helper method to define mock.On call
+//   - id proto.AddressID
+//   - balance uint64
+//   - changed ChangedDataEntryGetter
+func (_e *MockEnrichedSmartState_Expecter) BoostNewestGeneratingBalance(id any, balance any, changed any) *MockEnrichedSmartState_BoostNewestGeneratingBalance_Call {
+	return &MockEnrichedSmartState_BoostNewestGeneratingBalance_Call{Call: _e.mock.On("BoostNewestGeneratingBalance", id, balance, changed)}
+}
+
+func (_c *MockEnrichedSmartState_BoostNewestGeneratingBalance_Call) Run(run func(id proto.AddressID, balance uint64, changed ChangedDataEntryGetter)) *MockEnrichedSmartState_BoostNewestGeneratingBalance_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 proto.AddressID
+		if args[0] != nil {
+			arg0 = args[0].(proto.AddressID)
+		}
+		var arg1 uint64
+		if args[1] != nil {
+			arg1 = args[1].(uint64)
+		}
+		var arg2 ChangedDataEntryGetter
+		if args[2] != nil {
+			arg2 = args[2].(ChangedDataEntryGetter)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *MockEnrichedSmartState_BoostNewestGeneratingBalance_Call) Return(v uint64, err error) *MockEnrichedSmartState_BoostNewestGeneratingBalance_Call {
+	_c.Call.Return(v, err)
+	return _c
+}
+
+func (_c *MockEnrichedSmartState_BoostNewestGeneratingBalance_Call) RunAndReturn(run func(id proto.AddressID, balance uint64, changed ChangedDataEntryGetter) (uint64, error)) *MockEnrichedSmartState_BoostNewestGeneratingBalance_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // EstimatorVersion provides a mock function for the type MockEnrichedSmartState
 func (_mock *MockEnrichedSmartState) EstimatorVersion() (int, error) {
 	ret := _mock.Called()
@@ -824,6 +896,144 @@ func (_c *MockEnrichedSmartState_NewestFullWavesBalance_Call) Return(fullWavesBa
 }
 
 func (_c *MockEnrichedSmartState_NewestFullWavesBalance_Call) RunAndReturn(run func(account proto.Recipient) (*proto.FullWavesBalance, error)) *MockEnrichedSmartState_NewestFullWavesBalance_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// NewestGenerationPeriodOf provides a mock function for the type MockEnrichedSmartState
+func (_mock *MockEnrichedSmartState) NewestGenerationPeriodOf(height proto.Height) (proto.Height, proto.Height, bool, error) {
+	ret := _mock.Called(height)
+
+	if len(ret) == 0 {
+		panic("no return value specified for NewestGenerationPeriodOf")
+	}
+
+	var r0 proto.Height
+	var r1 proto.Height
+	var r2 bool
+	var r3 error
+	if returnFunc, ok1 := ret.Get(0).(func(proto.Height) (proto.Height, proto.Height, bool, error)); ok1 {
+		return returnFunc(height)
+	}
+	if returnFunc, ok1 := ret.Get(0).(func(proto.Height) proto.Height); ok1 {
+		r0 = returnFunc(height)
+	} else {
+		r0 = ret.Get(0).(proto.Height)
+	}
+	if returnFunc, ok1 := ret.Get(1).(func(proto.Height) proto.Height); ok1 {
+		r1 = returnFunc(height)
+	} else {
+		r1 = ret.Get(1).(proto.Height)
+	}
+	if returnFunc, ok1 := ret.Get(2).(func(proto.Height) bool); ok1 {
+		r2 = returnFunc(height)
+	} else {
+		r2 = ret.Get(2).(bool)
+	}
+	if returnFunc, ok1 := ret.Get(3).(func(proto.Height) error); ok1 {
+		r3 = returnFunc(height)
+	} else {
+		r3 = ret.Error(3)
+	}
+	return r0, r1, r2, r3
+}
+
+// MockEnrichedSmartState_NewestGenerationPeriodOf_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'NewestGenerationPeriodOf'
+type MockEnrichedSmartState_NewestGenerationPeriodOf_Call struct {
+	*mock.Call
+}
+
+// NewestGenerationPeriodOf is a helper method to define mock.On call
+//   - height proto.Height
+func (_e *MockEnrichedSmartState_Expecter) NewestGenerationPeriodOf(height any) *MockEnrichedSmartState_NewestGenerationPeriodOf_Call {
+	return &MockEnrichedSmartState_NewestGenerationPeriodOf_Call{Call: _e.mock.On("NewestGenerationPeriodOf", height)}
+}
+
+func (_c *MockEnrichedSmartState_NewestGenerationPeriodOf_Call) Run(run func(height proto.Height)) *MockEnrichedSmartState_NewestGenerationPeriodOf_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 proto.Height
+		if args[0] != nil {
+			arg0 = args[0].(proto.Height)
+		}
+		run(
+			arg0,
+		)
+	})
+	return _c
+}
+
+func (_c *MockEnrichedSmartState_NewestGenerationPeriodOf_Call) Return(start proto.Height, end proto.Height, ok bool, err error) *MockEnrichedSmartState_NewestGenerationPeriodOf_Call {
+	_c.Call.Return(start, end, ok, err)
+	return _c
+}
+
+func (_c *MockEnrichedSmartState_NewestGenerationPeriodOf_Call) RunAndReturn(run func(height proto.Height) (proto.Height, proto.Height, bool, error)) *MockEnrichedSmartState_NewestGenerationPeriodOf_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// NewestIsCommittedGenerator provides a mock function for the type MockEnrichedSmartState
+func (_mock *MockEnrichedSmartState) NewestIsCommittedGenerator(addr proto.WavesAddress, height proto.Height) (bool, error) {
+	ret := _mock.Called(addr, height)
+
+	if len(ret) == 0 {
+		panic("no return value specified for NewestIsCommittedGenerator")
+	}
+
+	var r0 bool
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(proto.WavesAddress, proto.Height) (bool, error)); ok {
+		return returnFunc(addr, height)
+	}
+	if returnFunc, ok := ret.Get(0).(func(proto.WavesAddress, proto.Height) bool); ok {
+		r0 = returnFunc(addr, height)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+	if returnFunc, ok := ret.Get(1).(func(proto.WavesAddress, proto.Height) error); ok {
+		r1 = returnFunc(addr, height)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockEnrichedSmartState_NewestIsCommittedGenerator_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'NewestIsCommittedGenerator'
+type MockEnrichedSmartState_NewestIsCommittedGenerator_Call struct {
+	*mock.Call
+}
+
+// NewestIsCommittedGenerator is a helper method to define mock.On call
+//   - addr proto.WavesAddress
+//   - height proto.Height
+func (_e *MockEnrichedSmartState_Expecter) NewestIsCommittedGenerator(addr any, height any) *MockEnrichedSmartState_NewestIsCommittedGenerator_Call {
+	return &MockEnrichedSmartState_NewestIsCommittedGenerator_Call{Call: _e.mock.On("NewestIsCommittedGenerator", addr, height)}
+}
+
+func (_c *MockEnrichedSmartState_NewestIsCommittedGenerator_Call) Run(run func(addr proto.WavesAddress, height proto.Height)) *MockEnrichedSmartState_NewestIsCommittedGenerator_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 proto.WavesAddress
+		if args[0] != nil {
+			arg0 = args[0].(proto.WavesAddress)
+		}
+		var arg1 proto.Height
+		if args[1] != nil {
+			arg1 = args[1].(proto.Height)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *MockEnrichedSmartState_NewestIsCommittedGenerator_Call) Return(b bool, err error) *MockEnrichedSmartState_NewestIsCommittedGenerator_Call {
+	_c.Call.Return(b, err)
+	return _c
+}
+
+func (_c *MockEnrichedSmartState_NewestIsCommittedGenerator_Call) RunAndReturn(run func(addr proto.WavesAddress, height proto.Height) (bool, error)) *MockEnrichedSmartState_NewestIsCommittedGenerator_Call {
 	_c.Call.Return(run)
 	return _c
 }

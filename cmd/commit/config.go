@@ -23,6 +23,10 @@ type config struct {
 	pk        crypto.PublicKey
 	fee       uint64
 	timestamp uint64
+	// bindPoPToSender selects the form of the proof of possession. The utility does not know the chain state,
+	// so the user tells whether the Finality Improvements rules (feature 27) are on at the height
+	// of the block that will contain the transaction.
+	bindPoPToSender bool
 }
 
 func (c *config) parse(args []string) error {
@@ -36,6 +40,7 @@ func (c *config) parse(args []string) error {
 		privateKey string
 		fee        uint64
 		ts         string
+		bind       bool
 	)
 	fs.Uint64Var(&height, "height", 0, "Height of generation period start")
 	fs.StringVar(&privateKey, "private-key", "", "Waves private key in Base58")
@@ -43,6 +48,9 @@ func (c *config) parse(args []string) error {
 	fs.StringVar(&ts, "timestamp", "",
 		"Transaction timestamp (default: current time), can be absolute (e.g. '15:04') or relative "+
 			"(e.g. '+1h30m' or '-45s')")
+	fs.BoolVar(&bind, "bind-pop-to-sender", false,
+		"Bind the proof of possession to the sender's public key, required since feature 27 "+
+			"(Proven Inference) is activated")
 	if err := fs.Parse(args[1:]); err != nil {
 		fs.SetOutput(os.Stderr)
 		fs.Usage()
@@ -78,6 +86,7 @@ func (c *config) parse(args []string) error {
 		return tsErr
 	}
 	c.timestamp = timestamp
+	c.bindPoPToSender = bind
 	return nil
 }
 

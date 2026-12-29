@@ -80,7 +80,9 @@ func newBlockchainEntitiesStorage(
 	hs *historyStorage, sets *settings.BlockchainSettings, rw *blockReadWriter, calcHashes bool,
 ) (*blockchainEntitiesStorage, error) {
 	asts := newAssets(hs.db, hs.dbBatch, hs)
-	bal, err := newBalances(hs.db, hs, asts, sets, calcHashes)
+	fts := newFeatures(rw, hs.db, hs, sets, settings.FeaturesInfo)
+	ads := newAccountsDataStorage(hs.db, hs.dbBatch, hs, calcHashes)
+	bal, err := newBalances(hs.db, hs, asts, newWorkBoost(fts, ads, sets), sets, calcHashes)
 	if err != nil {
 		return nil, err
 	}
@@ -88,7 +90,6 @@ func newBlockchainEntitiesStorage(
 	if err != nil {
 		return nil, err
 	}
-	fts := newFeatures(rw, hs.db, hs, sets, settings.FeaturesInfo)
 	cmt := newCommitments(hs, calcHashes)
 	return &blockchainEntitiesStorage{
 		hs:                hs,
@@ -101,7 +102,7 @@ func newBlockchainEntitiesStorage(
 		features:          fts,
 		monetaryPolicy:    newMonetaryPolicy(hs, sets),
 		ordersVolumes:     newOrdersVolumes(hs),
-		accountsDataStor:  newAccountsDataStorage(hs.db, hs.dbBatch, hs, calcHashes),
+		accountsDataStor:  ads,
 		sponsoredAssets:   newSponsoredAssets(rw, fts, hs, sets, calcHashes),
 		scriptsStorage:    ss,
 		scriptsComplexity: newScriptsComplexity(hs),
@@ -241,6 +242,7 @@ func (s *blockchainEntitiesStorage) reset() {
 	s.aliases.reset()
 	s.commitments.reset()
 	s.generators.reset()
+	s.features.clearCache() // The uncommitted activations are discarded, so the cached ones may be stale.
 }
 
 func (s *blockchainEntitiesStorage) flush() error {
@@ -672,6 +674,11 @@ func newStateManager(
 	if gErr := initGenesis(state, height, settings); gErr != nil {
 		return nil, gErr
 	}
+	// The activation of a feature is checked when it is stored, but the existing state could be created by another
+	// version of the node.
+	if fErr := stor.features.checkActivatedFeatures(); fErr != nil {
+		return nil, wrapErr(stateerr.Other, errors.Wrap(fErr, "failed to check activated features"))
+	}
 	if err := state.loadLastBlock(); err != nil {
 		return nil, wrapErr(stateerr.RetrievalError, err)
 	}
@@ -727,7 +734,7 @@ func (s *stateManager) NewestBlockInfoByHeight(height proto.Height) (*proto.Bloc
 	if err != nil {
 		return nil, err
 	}
-	rewards, err := s.newestBlockRewards(generator, height)
+	rewards, err := s.newestScriptBlockRewards(generator, height)
 	if err != nil {
 		return nil, err
 	}
@@ -839,15 +846,16 @@ func (s *stateManager) TopBlock() *proto.Block {
 }
 
 func blockVRFCommon(
-	settings *settings.BlockchainSettings,
+	sets *settings.BlockchainSettings,
 	blockHeader *proto.BlockHeader,
 	blockHeight proto.Height,
 	hitSourceProvider func(proto.Height) ([]byte, error),
+	isActivatedAtHeight func(featureID int16, height uint64) bool,
 ) ([]byte, error) {
 	if blockHeader.Version < proto.ProtobufBlockVersion {
 		return nil, nil
 	}
-	pos := consensus.NewFairPosCalculator(settings.DelayDelta, settings.MinBlockTime)
+	pos := consensus.NewFairPosCalculator(sets.DelayDelta, sets.MinBlockTime)
 	// use previous height for VRF calculation because given block height should not be included in VRF calculation
 	prevHeight := blockHeight - 1
 	p := pos.HeightForHit(prevHeight)
@@ -856,7 +864,10 @@ func blockVRFCommon(
 		return nil, err
 	}
 	gsp := consensus.VRFGenerationSignatureProvider
-	ok, vrf, err := gsp.VerifyGenerationSignature(blockHeader.GeneratorPublicKey, refHitSource, blockHeader.GenSignature)
+	denyWeakKey := isActivatedAtHeight(int16(settings.RideV6), prevHeight)
+	ok, vrf, err := gsp.VerifyGenerationSignature(
+		blockHeader.GeneratorPublicKey, refHitSource, blockHeader.GenSignature, denyWeakKey,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -869,13 +880,15 @@ func blockVRFCommon(
 // newestBlockVRF calculates VRF value for the block at given height.
 // If block version is less than protobuf block version, returns nil.
 func (s *stateManager) newestBlockVRF(blockHeader *proto.BlockHeader, blockHeight proto.Height) ([]byte, error) {
-	return blockVRFCommon(s.settings, blockHeader, blockHeight, s.NewestHitSourceAtHeight)
+	return blockVRFCommon(s.settings, blockHeader, blockHeight, s.NewestHitSourceAtHeight,
+		s.stor.features.newestIsActivatedAtHeight)
 }
 
 // BlockVRF calculates VRF value for the block at given height.
 // If block version is less than protobuf block version, returns nil.
 func (s *stateManager) BlockVRF(blockHeader *proto.BlockHeader, blockHeight proto.Height) ([]byte, error) {
-	return blockVRFCommon(s.settings, blockHeader, blockHeight, s.HitSourceAtHeight)
+	return blockVRFCommon(s.settings, blockHeader, blockHeight, s.HitSourceAtHeight,
+		s.stor.features.isActivatedAtHeight)
 }
 
 func blockRewardsCommon(
@@ -893,18 +906,40 @@ func blockRewardsCommon(
 	return c.calculateRewards(generatorAddress, height, reward)
 }
 
-// newestBlockRewards calculates block rewards for the block at given height with given generator address.
-// If block reward feature is not activated at given height, returns empty proto.Rewards.
-func (s *stateManager) newestBlockRewards(generator proto.WavesAddress, height proto.Height) (proto.Rewards, error) {
-	blockRewardActivated := s.stor.features.newestIsActivatedAtHeight(int16(settings.BlockReward), height)
-	if !blockRewardActivated {
+// newestScriptBlockRewards returns the rewards of the block at the given height as Ride scripts see them.
+// They can differ from the paid rewards. Like in the Scala node (WavesEnvironment.toBlockInfo and getRewards), features
+// 19 and 20 are checked at the current height of the blockchain and not at the height of the block:
+//   - without feature 19 there are no rewards;
+//   - without feature 20 the reward is always split into thirds, see rewardCalculator.uncappedScriptRewards;
+//   - with feature 20 the rewards are the paid ones.
+func (s *stateManager) newestScriptBlockRewards(
+	generator proto.WavesAddress, height proto.Height,
+) (proto.Rewards, error) {
+	const genesisHeight = 1 // No block reward is paid for the genesis block.
+	distributionActivated, err := s.stor.features.newestIsActivated(int16(settings.BlockRewardDistribution))
+	if err != nil {
+		return nil, err
+	}
+	if !distributionActivated || height <= genesisHeight ||
+		!s.stor.features.newestIsActivatedAtHeight(int16(settings.BlockReward), height) {
 		return proto.Rewards{}, nil
 	}
 	blockRewardActivationHeight, err := s.stor.features.newestActivationHeight(int16(settings.BlockReward))
 	if err != nil {
 		return nil, err
 	}
-	return blockRewardsCommon(generator, height, s.settings, s.stor, blockRewardActivationHeight)
+	cappedRewardsActivated, err := s.stor.features.newestIsActivated(int16(settings.CappedRewards))
+	if err != nil {
+		return nil, err
+	}
+	if cappedRewardsActivated {
+		return blockRewardsCommon(generator, height, s.settings, s.stor, blockRewardActivationHeight)
+	}
+	reward, err := s.stor.monetaryPolicy.rewardAtHeight(height, blockRewardActivationHeight)
+	if err != nil {
+		return nil, err
+	}
+	return newRewardsCalculator(s.settings, s.stor.features).uncappedScriptRewards(generator, reward), nil
 }
 
 // BlockRewards calculates block rewards for the block at given height with given generator address.
@@ -1177,6 +1212,11 @@ func (s *stateManager) NewestFullWavesBalance(account proto.Recipient) (*proto.F
 	if err != nil {
 		return nil, wrapErr(stateerr.RetrievalError, err)
 	}
+	// There is no running script that changes the balance or the entries, so the balance is boosted as is.
+	bp.Generating, err = s.BoostNewestGeneratingBalance(addr.ID(), bp.Generating, nil)
+	if err != nil {
+		return nil, err
+	}
 	return bp.ToFullWavesBalance()
 }
 
@@ -1190,6 +1230,9 @@ func (s *stateManager) NewestFullWavesBalance(account proto.Recipient) (*proto.F
 // For example, for the block validation we are use min effective balance of the account from height 1 to 1000.
 // This function uses heights from 2 to 1001, where 1001 is the height of the applying block.
 // All changes of effective balance during the applying block are affecting the generating balance.
+//
+// The generating balance doesn't include the boost by the recorded work, because the running script may lower
+// the balance first. BoostNewestGeneratingBalance must be applied to the result.
 func (s *stateManager) WavesBalanceProfile(id proto.AddressID) (*types.WavesBalanceProfile, error) {
 	profile, err := s.newestWavesBalanceProfile(id)
 	if err != nil {
@@ -1201,7 +1244,7 @@ func (s *stateManager) WavesBalanceProfile(id proto.AddressID) (*types.WavesBala
 		return nil, wrapErr(stateerr.RetrievalError, err)
 	}
 	var generating uint64
-	if gb, gbErr := s.stor.balances.newestGeneratingBalance(id, height); gbErr == nil {
+	if gb, gbErr := s.stor.balances.newestGeneratingBalanceWithoutBoost(id, height); gbErr == nil {
 		generating = gb
 	}
 	var challenged bool
@@ -1220,6 +1263,24 @@ func (s *stateManager) WavesBalanceProfile(id proto.AddressID) (*types.WavesBala
 		Generating: generating,
 		Challenged: challenged,
 	}, nil
+}
+
+// BoostNewestGeneratingBalance increases the generating balance, which the caller made from the result of
+// WavesBalanceProfile, by the account's share of the recorded work (feature ProvenInference).
+// The entries given by changed replace the entries of the state, changed is nil if only the state must be used.
+func (s *stateManager) BoostNewestGeneratingBalance(
+	id proto.AddressID, balance uint64, changed types.ChangedDataEntryGetter,
+) (uint64, error) {
+	// WavesBalanceProfile reads the balance at the same height.
+	height, err := s.AddingBlockHeight()
+	if err != nil {
+		return 0, wrapErr(stateerr.RetrievalError, err)
+	}
+	boosted, err := s.stor.balances.boostNewestGeneratingBalance(id, height, balance, changed)
+	if err != nil {
+		return 0, wrapErr(stateerr.RetrievalError, err)
+	}
+	return boosted, nil
 }
 
 func (s *stateManager) NewestWavesBalance(account proto.Recipient) (uint64, error) {
@@ -1321,7 +1382,45 @@ func (s *stateManager) addRewardVote(block *proto.Block, height uint64) error {
 	if err != nil {
 		return err
 	}
+	start, _ := s.stor.monetaryPolicy.blockRewardVotingPeriod(height, activation, isCappedRewardsActivated)
+	if height > start {
+		// The voting changes the reward only between voting periods, but the activation of features 26 and 27 can
+		// reset it inside of one.
+		changed, chErr := s.stor.monetaryPolicy.isRewardChangedAtHeight(height)
+		if chErr != nil {
+			return chErr
+		}
+		if changed {
+			return s.recountRewardVotes(block, start, height)
+		}
+	}
 	return s.stor.monetaryPolicy.vote(block.RewardVote, height, activation, isCappedRewardsActivated, block.BlockID())
+}
+
+// recountRewardVotes counts the votes of the voting period from its start up to the given last block again, because
+// the previous blocks of the period were counted against the reward before the reset.
+// The Scala node compares all the votes of the period with the latest reward, see
+// BlockchainUpdaterImpl.computeNextReward.
+func (s *stateManager) recountRewardVotes(block *proto.Block, start, height proto.Height) error {
+	votes, err := s.newestRewardVotes(start, height-1)
+	if err != nil {
+		return err
+	}
+	votes = append(votes, block.RewardVote)
+	return s.stor.monetaryPolicy.recountVotes(votes, height, block.BlockID())
+}
+
+// newestRewardVotes returns the reward votes of the blocks from the first to the last height, both included.
+func (s *stateManager) newestRewardVotes(first, last proto.Height) ([]int64, error) {
+	votes := make([]int64, 0, last-first+1)
+	for h := first; h <= last; h++ {
+		header, err := s.NewestHeaderByHeight(h)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to get newest header by height %d", h)
+		}
+		votes = append(votes, header.RewardVote)
+	}
+	return votes, nil
 }
 
 // addNewBlock adds new block to the state and performs actions before and after addition of the block.
@@ -1455,6 +1554,12 @@ func (s *stateManager) afterAppendBlock(block *proto.Block, blockHeight proto.He
 	if err := s.addFeaturesVotes(block); err != nil {
 		return err
 	}
+	// The voting window includes the block at its last height, so features are approved after the block is added.
+	if s.isVotingWindowEnd(blockHeight) {
+		if err := s.finishVoting(block, blockHeight); err != nil {
+			return errors.Wrapf(err, "failed to finish features voting at height %d", blockHeight)
+		}
+	}
 	blockRewardActivated := s.stor.features.newestIsActivatedAtHeight(int16(settings.BlockReward), blockHeight)
 	// Count reward vote.
 	if blockRewardActivated {
@@ -1586,10 +1691,33 @@ func (s *stateManager) AddDeserializedBlocksWithSnapshots(
 	return lastBlock, nil
 }
 
-func (s *stateManager) needToFinishVotingPeriod(blockchainHeight proto.Height) bool {
-	nextBlockHeight := blockchainHeight + 1
-	votingFinishHeight := (nextBlockHeight % s.settings.ActivationWindowSize(nextBlockHeight)) == 0
-	return votingFinishHeight
+// isVotingWindowEnd reports whether the height is the last one of a features voting window.
+// Features are approved after the block at this height is applied.
+// There is no voting on a custom blockchain without the size of the window in its settings.
+func (s *stateManager) isVotingWindowEnd(height proto.Height) bool {
+	window := s.settings.ActivationWindowSize(height)
+	return window != 0 && height%window == 0
+}
+
+// isFeaturesActivationHeight reports whether approved features can be activated at the height.
+// It is the last height of a voting window. After the doubling of the window it is also the height one window of the
+// old size after the last approval before the doubling, which can be in the middle of a doubled window.
+func (s *stateManager) isFeaturesActivationHeight(height proto.Height) bool {
+	if s.isVotingWindowEnd(height) {
+		return true
+	}
+	window := s.settings.FeaturesVotingPeriod // The size of the window before the doubling.
+	if height <= window {
+		return false
+	}
+	approvalHeight := height - window
+	return s.isVotingWindowEnd(approvalHeight) && s.settings.FeatureActivationHeight(approvalHeight) == height
+}
+
+// isVotingWindowStart reports whether the height is the first one of a features voting window.
+func (s *stateManager) isVotingWindowStart(height proto.Height) bool {
+	window := s.settings.ActivationWindowSize(height)
+	return window != 0 && (height-1)%window == 0
 }
 
 func (s *stateManager) needToRecalculateVotesAfterCappedRewardActivationInVotingPeriod(height proto.Height) (bool, error) {
@@ -1624,15 +1752,15 @@ func (s *stateManager) isBlockRewardTermOver(height proto.Height) (bool, error) 
 	return false, nil
 }
 
+// blockRewardVotingPeriod returns the voting period of the reward term that includes the given height.
+// Feature 20 "CappedRewards" is checked at that height, because its activation at the next height can be already stored
+// when the end of the term is checked. The Scala node does the same, see BlockchainUpdaterImpl.computeNextReward.
 func (s *stateManager) blockRewardVotingPeriod(height proto.Height) (start, end proto.Height, err error) {
 	activationHeight, err := s.stor.features.newestActivationHeight(int16(settings.BlockReward))
 	if err != nil {
 		return 0, 0, err
 	}
-	isCappedRewardsActivated, err := s.stor.features.newestIsActivated(int16(settings.CappedRewards))
-	if err != nil {
-		return 0, 0, err
-	}
+	isCappedRewardsActivated := s.stor.features.newestIsActivatedAtHeight(int16(settings.CappedRewards), height)
 	start, end = s.stor.monetaryPolicy.blockRewardVotingPeriod(height, activationHeight, isCappedRewardsActivated)
 	return start, end, nil
 }
@@ -1686,8 +1814,7 @@ func (s *stateManager) featureActivationHeightForHeight(f settings.Feature, h pr
 	if err != nil {
 		return 0, err
 	}
-	featureHeight := approvalHeight + s.settings.ActivationWindowSize(h) // calculate feature activation height
-	return featureHeight, nil
+	return s.settings.FeatureActivationHeight(approvalHeight), nil
 }
 
 func (s *stateManager) needToCancelLeases(blockHeight uint64) (bool, error) {
@@ -1787,12 +1914,19 @@ func (s *stateManager) blockchainHeightAction(blockchainHeight uint64, lastBlock
 			return dsaErr
 		}
 	}
-	if s.needToFinishVotingPeriod(blockchainHeight) {
-		if err := s.finishVoting(blockchainHeight, lastBlock); err != nil {
-			return err
+	nextBlockHeight := blockchainHeight + 1
+	if s.isFeaturesActivationHeight(nextBlockHeight) {
+		// Features are activated before the block is applied, because the block is validated by the new rules.
+		// The approval of features waits for the votes of the block, see afterAppendBlock.
+		if afErr := s.stor.features.activateFeatures(nextBlockHeight, lastBlock); afErr != nil {
+			return afErr
 		}
-		if err := s.stor.features.resetVotes(nextBlock); err != nil {
-			return err
+	}
+	if s.isVotingWindowStart(nextBlockHeight) {
+		// The counters are reset by the first block of the window and not by the last block of the previous one,
+		// so at the last height of a window they still show all its votes.
+		if rvErr := s.stor.features.resetVotes(nextBlock); rvErr != nil {
+			return rvErr
 		}
 	}
 
@@ -1827,6 +1961,11 @@ func (s *stateManager) blockchainHeightAction(blockchainHeight uint64, lastBlock
 	// The reset of the block reward must be done after the update of the block reward above, this way it
 	// overrides the reward change produced by the voting at the same height.
 	if rbrErr := resetBlockRewardOnAdjustedDistributionActivation(
+		s.stor.features, s.stor.monetaryPolicy, blockchainHeight+1, nextBlock,
+	); rbrErr != nil {
+		return rbrErr
+	}
+	if rbrErr := resetBlockRewardOnProvenInferenceActivation(
 		s.stor.features, s.stor.monetaryPolicy, blockchainHeight+1, nextBlock,
 	); rbrErr != nil {
 		return rbrErr
@@ -1895,10 +2034,13 @@ func activateFeaturesAtSponsoredInvokeFeeFixHeight(
 // A pre-activated feature 26 has the activation height of 1 and no block reward is paid for the genesis
 // block, so the reset never happens on such a blockchain and the initial block reward from the settings
 // is used instead. The Scala node behaves the same way.
+// There is no reset if feature 27 "Proven Inference" is activated at the height, because it has its own reward,
+// see resetBlockRewardOnProvenInferenceActivation.
 func resetBlockRewardOnAdjustedDistributionActivation(
 	feat featuresState, mp *monetaryPolicy, height proto.Height, blockID proto.BlockID,
 ) error {
-	if !feat.newestIsActivatedAtHeight(int16(settings.AdjustedBlockRewardDistribution), height) {
+	if !feat.newestIsActivatedAtHeight(int16(settings.AdjustedBlockRewardDistribution), height) ||
+		feat.newestIsActivatedAtHeight(int16(settings.ProvenInference), height) {
 		return nil
 	}
 	activationHeight, err := feat.newestActivationHeight(int16(settings.AdjustedBlockRewardDistribution))
@@ -1911,23 +2053,82 @@ func resetBlockRewardOnAdjustedDistributionActivation(
 	return mp.saveNewRewardChange(adjustedFullReward, height, blockID)
 }
 
-func (s *stateManager) finishVoting(height uint64, blockID proto.BlockID) error {
-	nextBlockHeight := height + 1
-	if err := s.stor.features.finishVoting(nextBlockHeight, blockID); err != nil {
-		return err
+// resetBlockRewardOnProvenInferenceActivation sets the block reward to the initial value of feature 27
+// "Proven Inference" at its activation height or, if no block is rewarded at that height yet, at the first rewarded
+// block. The reward stays votable after that, the voting continues from the new value.
+// Unlike feature 26, it also works for a pre-activated feature 27: the initial block reward from the settings is
+// never paid then. See Scala BlockchainUpdaterImpl.computeNextReward.
+func resetBlockRewardOnProvenInferenceActivation(
+	feat featuresState, mp *monetaryPolicy, height proto.Height, blockID proto.BlockID,
+) error {
+	const firstBlockAfterGenesis = 2 // No block reward is paid for the genesis block.
+	if !feat.newestIsActivatedAtHeight(int16(settings.ProvenInference), height) ||
+		!feat.newestIsActivatedAtHeight(int16(settings.BlockReward), height) {
+		return nil
 	}
-	return nil
+	activationHeight, err := feat.newestActivationHeight(int16(settings.ProvenInference))
+	if err != nil {
+		return errors.Wrap(err, "failed to get activation height of feature 27")
+	}
+	blockRewardActivationHeight, err := feat.newestActivationHeight(int16(settings.BlockReward))
+	if err != nil {
+		return errors.Wrap(err, "failed to get activation height of feature 14")
+	}
+	if height != max(activationHeight, blockRewardActivationHeight, firstBlockAfterGenesis) { // one time action
+		return nil
+	}
+	return mp.saveNewRewardChange(feature27FullReward, height, blockID)
 }
 
+// finishVoting approves features by the votes of the voting window that ends with the given block.
+func (s *stateManager) finishVoting(block *proto.Block, height proto.Height) error {
+	previousVotes, err := s.votesBeforeLastBlock(height)
+	if err != nil {
+		return err
+	}
+	return s.stor.features.approveFeatures(height, previousVotes, block.Features, block.BlockID())
+}
+
+// votesBeforeLastBlock counts the feature votes of the voting window that ends at the given height, without the votes
+// of the last block of the window.
+// The votes are counted from the block headers. The stored counters can't be trusted here: a database of the previous
+// node version can have counters of an unfinished window that include the vote of the block before the window.
+// The result must not depend on the moment of the node update.
+func (s *stateManager) votesBeforeLastBlock(height proto.Height) (map[int16]uint64, error) {
+	votes := make(map[int16]uint64)
+	for h := height - s.settings.ActivationWindowSize(height) + 1; h < height; h++ {
+		header, err := s.NewestHeaderByHeight(h)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to get newest header by height %d", h)
+		}
+		for _, featureID := range header.Features {
+			votes[featureID]++
+		}
+	}
+	return votes, nil
+}
+
+// updateBlockReward applies the result of the voting period that ends at lastBlockHeight.
+// The votes are counted again from the block headers. The stored counters can't be trusted here: a database of the
+// previous node version can have counters of an unfinished voting period, where a block without a vote erased the votes
+// before it. The result must not depend on the moment of the node update.
 func (s *stateManager) updateBlockReward(nextBlockID proto.BlockID, lastBlockHeight proto.Height) error {
+	start, _, err := s.blockRewardVotingPeriod(lastBlockHeight)
+	if err != nil {
+		return err
+	}
+	votes, err := s.newestRewardVotes(start, lastBlockHeight)
+	if err != nil {
+		return err
+	}
+	if rErr := s.stor.monetaryPolicy.recountVotes(votes, lastBlockHeight, nextBlockID); rErr != nil {
+		return errors.Wrap(rErr, "failed to recount reward votes")
+	}
 	blockRewardActivationHeight, err := s.stor.features.newestActivationHeight(int16(settings.BlockReward))
 	if err != nil {
 		return err
 	}
-	isCappedRewardsActivated, err := s.stor.features.newestIsActivated(int16(settings.CappedRewards))
-	if err != nil {
-		return err
-	}
+	isCappedRewardsActivated := s.stor.features.newestIsActivatedAtHeight(int16(settings.CappedRewards), lastBlockHeight)
 	return s.stor.monetaryPolicy.updateBlockReward(
 		nextBlockID,
 		lastBlockHeight,
@@ -2120,6 +2321,15 @@ func (s *stateManager) addBlocks() (_ *proto.Block, retErr error) { //nolint:non
 	defer func() {
 		// Reset in-memory storages and load last block in defer.
 		s.reset()
+		if retErr != nil {
+			// The cache can hold scripts of the rejected blocks. If they are left there, the accounts are taken for
+			// scripted ones and their signatures are not checked in the next blocks.
+			if cErr := s.stor.scriptsStorage.clearCache(); cErr != nil {
+				fErr := stderrs.Join(retErr, cErr)
+				slog.Error("Failed to clear scripts cache after failure to add blocks", logging.Error(fErr))
+				panic(fErr)
+			}
+		}
 		if lbErr := s.loadLastBlock(); lbErr != nil {
 			fErr := stderrs.Join(retErr, lbErr)
 			slog.Error("Failed to load last block", logging.Error(fErr))
@@ -2243,9 +2453,9 @@ func (s *stateManager) processBlockInPack(
 	}
 	blockchainCurHeight++ // we've just added a new block and applied blockchain fix, so we have a new height
 
-	if s.needToFinishVotingPeriod(blockchainCurHeight) {
-		// If we need to finish voting period on the next block (h+1) then
-		// we have to check that protobuf will be activated on next block
+	if s.isFeaturesActivationHeight(blockchainCurHeight + 1) {
+		// If features can be activated at the next height (h+1) then we have to check that protobuf will be activated
+		// on next block.
 		s.checkProtobufActivation(blockchainCurHeight + 1)
 	}
 	return nil
@@ -2445,6 +2655,8 @@ func (s *stateManager) rollbackToImpl(removalEdge proto.BlockID) error {
 	}
 	// Clear features cache
 	s.stor.features.clearCache()
+	// Clear the cache of committed generators.
+	s.stor.commitments.clearCache()
 
 	if err := s.stor.flush(); err != nil {
 		slog.Error("Failed to flush history storage cache after rollback",
@@ -2650,6 +2862,12 @@ func (s *stateManager) VotesNumAtHeight(featureID int16, height proto.Height) (u
 	return votesNum, nil
 }
 
+// VotesForFeatureElection returns the number of votes that approves a feature at the end of the voting window
+// of the given height.
+func (s *stateManager) VotesForFeatureElection(height proto.Height) (uint64, error) {
+	return s.stor.features.votesForFeatureElection(height), nil
+}
+
 func (s *stateManager) VotesNum(featureID int16) (uint64, error) {
 	votesNum, err := s.stor.features.featureVotes(featureID)
 	if err != nil {
@@ -2672,6 +2890,19 @@ func (s *stateManager) NewestIsActiveAtHeight(featureID int16, height proto.Heig
 
 func (s *stateManager) IsActiveAtHeight(featureID int16, height proto.Height) (bool, error) {
 	return s.stor.features.isActivatedAtHeight(featureID, height), nil
+}
+
+// NewestIsProvenInferenceActiveAtHeight reports whether feature 27 "Proven Inference"
+// is activated at the given height,
+// taking into account the not yet flushed changes.
+func (s *stateManager) NewestIsProvenInferenceActiveAtHeight(height proto.Height) (bool, error) {
+	return s.stor.features.newestIsProvenInferenceActivatedAtHeight(height), nil
+}
+
+// IsProvenInferenceActiveAtHeight reports whether feature 27 "Proven Inference"
+// is activated at the given height.
+func (s *stateManager) IsProvenInferenceActiveAtHeight(height proto.Height) (bool, error) {
+	return s.stor.features.isProvenInferenceActivatedAtHeight(height), nil
 }
 
 func (s *stateManager) NewestActivationHeight(featureID int16) (uint64, error) {
@@ -3412,7 +3643,9 @@ func (s *stateManager) ShouldPersistAddressTransactions() (bool, error) {
 }
 
 // RewardAtHeight return reward for the block at the given height.
-// It takes into account the reward multiplier introduced with the feature #23 (Boost Block Reward).
+// It takes into account the reward multiplier introduced with the feature #23 "BoostBlockReward",
+// which is not applied after the activation of the feature #26 "AdjustedBlockRewardDistribution" or
+// the feature #27 "ProvenInference".
 func (s *stateManager) RewardAtHeight(height proto.Height) (uint64, error) {
 	blockRewardActivated := s.stor.features.isActivatedAtHeight(int16(settings.BlockReward), height)
 	if !blockRewardActivated {
@@ -3464,7 +3697,8 @@ func (s *stateManager) getInitialTotalWavesAmount() uint64 {
 // TotalWavesAmount returns total amount of Waves in the system at the given height.
 // It returns the initial Waves amount of 100 000 000 before activation of feature #14 "BlockReward".
 // It takes into account the reward multiplier introduced with the feature #23 "BoostBlockReward",
-// which is not applied after the activation of the feature #26 "AdjustedBlockRewardDistribution".
+// which is not applied after the activation of the feature #26 "AdjustedBlockRewardDistribution" or
+// the feature #27 "ProvenInference".
 func (s *stateManager) TotalWavesAmount(height proto.Height) (uint64, error) {
 	initialTotalAmount := s.getInitialTotalWavesAmount()
 	blockRewardActivated := s.stor.features.isActivatedAtHeight(int16(settings.BlockReward), height)
@@ -3503,17 +3737,20 @@ func rewardBoostFeatureInfo(
 		return 0, 0, err
 	}
 	rewardBoostLastHeight := rewardBoostActivationHeight + bs.BlockRewardBoostPeriod - 1
-	// Feature 26 supersedes feature 23, no block is boosted starting from the activation height of
-	// feature 26.
-	if feat.isActivatedAtHeight(int16(settings.AdjustedBlockRewardDistribution), h) {
-		adjustedActivationHeight, ahErr := feat.activationHeight(int16(settings.AdjustedBlockRewardDistribution))
+	// Features 26 and 27 supersede feature 23, no block is boosted starting from the earlier of their
+	// activation heights.
+	for _, f := range []settings.Feature{settings.AdjustedBlockRewardDistribution, settings.ProvenInference} {
+		if !feat.isActivatedAtHeight(int16(f), h) {
+			continue
+		}
+		supersededAt, ahErr := feat.activationHeight(int16(f))
 		if ahErr != nil {
 			return 0, 0, ahErr
 		}
-		if adjustedActivationHeight <= rewardBoostActivationHeight { // no block was boosted at all
+		if supersededAt <= rewardBoostActivationHeight { // no block was boosted at all
 			return 0, 0, nil
 		}
-		rewardBoostLastHeight = min(rewardBoostLastHeight, adjustedActivationHeight-1)
+		rewardBoostLastHeight = min(rewardBoostLastHeight, supersededAt-1)
 	}
 	return rewardBoostActivationHeight, rewardBoostLastHeight, nil
 }

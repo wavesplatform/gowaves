@@ -1,0 +1,16 @@
+{
+  "type": 2,
+  "id": "5jpwaJnERa8Gr1ChgrNYnmxm2EtZ4KHC5bW1ZLL7LCY1bUV9gFWFAGjpJaPDCawmFzguqGBgYDyeocpEsKWeYDM1",
+  "fee": 100000,
+  "feeAssetId": null,
+  "timestamp": 1481646433000,
+  "sender": "3P89Gonteikxhpup4ExAf5SaQyHVzeQqvNg",
+  "senderPublicKey": "4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM",
+  "proofs": [
+    "5jpwaJnERa8Gr1ChgrNYnmxm2EtZ4KHC5bW1ZLL7LCY1bUV9gFWFAGjpJaPDCawmFzguqGBgYDyeocpEsKWeYDM1"
+  ],
+  "recipient": "3P9NhLp8EZu2tfXwZzyT8FQuPo3eCA258BB",
+  "amount": 100000000,
+  "height": 273834,
+  "spentComplexity": 0
+}

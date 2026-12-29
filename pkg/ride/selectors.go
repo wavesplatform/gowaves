@@ -39,6 +39,11 @@ func selectFunctionsByName(v ast.LibraryVersion, enableInvocation bool) (func(st
 			return functionsV9, nil
 		}
 		return expressionFunctionsV9, nil
+	case ast.LibV10:
+		if enableInvocation {
+			return functionsV10, nil
+		}
+		return expressionFunctionsV10, nil
 	default:
 		return nil, unsupportedLibraryVersionEvaluationError(v)
 	}
@@ -62,6 +67,8 @@ func selectFunctions(v ast.LibraryVersion) (func(id int) rideFunction, error) {
 		return functionV8, nil
 	case ast.LibV9:
 		return functionV9, nil
+	case ast.LibV10:
+		return functionV10, nil
 	default:
 		return nil, unsupportedLibraryVersionEvaluationError(v)
 	}
@@ -85,6 +92,8 @@ func selectFunctionChecker(v ast.LibraryVersion) (func(name string) (uint16, boo
 		return checkFunctionV8, nil
 	case ast.LibV9:
 		return checkFunctionV9, nil
+	case ast.LibV10:
+		return checkFunctionV10, nil
 	default:
 		return nil, unsupportedLibraryVersionEvaluationError(v)
 	}
@@ -126,6 +135,8 @@ func selectEvaluationCostsProvider(v ast.LibraryVersion, ev evaluatorVersion) (m
 		return selectByEvaluatorVersion(ev, EvaluationCatalogueV8EvaluatorV1, EvaluationCatalogueV8EvaluatorV2)
 	case ast.LibV9:
 		return selectByEvaluatorVersion(ev, EvaluationCatalogueV9EvaluatorV1, EvaluationCatalogueV9EvaluatorV2)
+	case ast.LibV10:
+		return selectByEvaluatorVersion(ev, EvaluationCatalogueV10EvaluatorV1, EvaluationCatalogueV10EvaluatorV2)
 	default:
 		return nil, unsupportedLibraryVersionEvaluationError(v)
 	}
@@ -149,6 +160,8 @@ func selectFunctionNameProvider(v ast.LibraryVersion) (func(int) string, error) 
 		return functionNameV8, nil
 	case ast.LibV9:
 		return functionNameV9, nil
+	case ast.LibV10:
+		return functionNameV10, nil
 	default:
 		return nil, unsupportedLibraryVersionEvaluationError(v)
 	}
@@ -174,6 +187,8 @@ func selectConstants(v ast.LibraryVersion) (func(int) rideConstructor, error) {
 		return constantV8, nil
 	case ast.LibV9:
 		return constantV9, nil
+	case ast.LibV10:
+		return constantV10, nil
 	default:
 		return nil, unsupportedLibraryVersionEvaluationError(v)
 	}
@@ -199,6 +214,8 @@ func selectConstantsChecker(v ast.LibraryVersion) (func(name string) (uint16, bo
 		return checkConstantV8, nil
 	case ast.LibV9:
 		return checkConstantV9, nil
+	case ast.LibV10:
+		return checkConstantV10, nil
 	default:
 		return nil, unsupportedLibraryVersionEvaluationError(v)
 	}
@@ -224,6 +241,8 @@ func selectConstantNames(v ast.LibraryVersion) ([]string, error) {
 		return ConstantsV8, nil
 	case ast.LibV9:
 		return ConstantsV9, nil
+	case ast.LibV10:
+		return ConstantsV10, nil
 	default:
 		return nil, unsupportedLibraryVersionEvaluationError(v)
 	}

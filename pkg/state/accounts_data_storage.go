@@ -3,6 +3,7 @@ package state
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"log/slog"
 
@@ -384,6 +385,76 @@ func (s *accountsDataStorage) retrieveIntegerEntry(addr proto.Address, key strin
 	}
 	entry.Key = key
 	return &entry, nil
+}
+
+// newestEntryAtHeight returns the entry as it was after the block at the given height, taking into account the not yet
+// flushed changes. The uncertain entries are those of the block being applied, so if there are any, the height must be
+// the height of this block.
+// Unlike retrieveNewestEntry it tells an absent entry from a read error: the result is not ok if there is no entry.
+// For a removed entry the result is *proto.DeleteDataEntry.
+func (s *accountsDataStorage) newestEntryAtHeight(
+	addr proto.WavesAddress, key string, height proto.Height,
+) (proto.DataEntry, bool, error) {
+	if entry, ok := s.uncertainEntries[entryId{addr.ID(), key}]; ok {
+		return entry.dataEntry, true, nil
+	}
+	addrNum, _, err := s.newestAddrToNum(addr)
+	if err != nil {
+		return absentEntry(err)
+	}
+	entryKey := accountsDataStorKey{addrNum, key}
+	history, err := s.hs.fullHistory(entryKey.bytes())
+	if err != nil {
+		return absentEntry(err)
+	}
+	return entryAtHeight(history, key, height, s.hs.stateDB.newestBlockNumByHeight)
+}
+
+// entryAtHeight does the same as newestEntryAtHeight, but according to the flushed state.
+func (s *accountsDataStorage) entryAtHeight(
+	addr proto.WavesAddress, key string, height proto.Height,
+) (proto.DataEntry, bool, error) {
+	addrNum, err := s.addrToNum(addr)
+	if err != nil {
+		return absentEntry(err)
+	}
+	entryKey := accountsDataStorKey{addrNum, key}
+	history, err := s.hs.getHistory(entryKey.bytes(), false)
+	if err != nil {
+		return absentEntry(err)
+	}
+	return entryAtHeight(history, key, height, s.hs.stateDB.blockNumByHeight)
+}
+
+// absentEntry turns the error of an absent entry into a result that is not ok, other errors are returned as is.
+func absentEntry(err error) (proto.DataEntry, bool, error) {
+	if isNotFoundInHistoryOrDBErr(err) {
+		return nil, false, nil
+	}
+	return nil, false, err
+}
+
+func entryAtHeight(
+	history *historyRecord, key string, height proto.Height, blockNumByHeight func(height uint64) (uint32, error),
+) (proto.DataEntry, bool, error) {
+	blockNum, err := blockNumByHeight(height)
+	if err != nil { // An unknown height is an error, not an absent entry.
+		return nil, false, fmt.Errorf("failed to get block number at height %d: %w", height, err)
+	}
+	historyEntry, ok := history.entryAtBlockNum(blockNum)
+	if !ok {
+		return nil, false, nil
+	}
+	var record dataEntryRecord
+	if uErr := record.unmarshalBinary(historyEntry.data); uErr != nil {
+		return nil, false, uErr
+	}
+	entry, err := proto.NewDataEntryFromValueBytes(record.value)
+	if err != nil {
+		return nil, false, err
+	}
+	entry.SetKey(key)
+	return entry, true, nil
 }
 
 func (s *accountsDataStorage) retrieveNewestBooleanEntry(addr proto.Address, key string) (*proto.BooleanDataEntry, error) {

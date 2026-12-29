@@ -2,10 +2,13 @@ package serialization
 
 import (
 	"encoding/base64"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/wavesplatform/gowaves/pkg/crypto"
 	"github.com/wavesplatform/gowaves/pkg/ride/ast"
 )
 
@@ -129,4 +132,31 @@ func BenchmarkParseDApp(b *testing.B) {
 		}
 		_ = tree
 	}
+}
+
+func TestParseLibraryVersionBounds(t *testing.T) {
+	require.Equal(t, ast.LibV10, ast.CurrentMaxLibraryVersion())
+	tree := &ast.Tree{
+		ContentType: ast.ContentTypeExpression,
+		LibVersion:  ast.LibV10,
+		Verifier:    ast.NewBooleanNode(true),
+	}
+	src, err := SerializeTree(tree)
+	require.NoError(t, err)
+	require.Equal(t, byte(10), src[0])
+
+	parsed, err := Parse(src)
+	require.NoError(t, err)
+	assert.Equal(t, ast.LibV10, parsed.LibVersion)
+	assert.Equal(t, ast.ContentTypeExpression, parsed.ContentType)
+
+	// Replace the version byte with 11 and fix the checksum, so only the version is wrong.
+	body := slices.Clone(src[:len(src)-4])
+	body[0] = 11
+	digest, err := crypto.SecureHash(body)
+	require.NoError(t, err)
+	body = append(body, digest[:4]...)
+	_, err = Parse(body)
+	assert.EqualError(t, err, "failed to parse script header: unsupported library version '11'")
+	assert.EqualError(t, CheckHeader(body), "failed to parse script header: unsupported library version '11'")
 }

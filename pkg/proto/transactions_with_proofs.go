@@ -57,6 +57,11 @@ const (
 	maxInvokeScriptWithProofsProtobufPayloadBytes        = 5 * 1024
 )
 
+// maxPBDataWithProofsTxBytes allows the growth of proofs after Ride V10 activation and one extra length byte per
+// proof, see PBTransactionSpec.maxLength of Scala node.
+const maxPBDataWithProofsTxBytes = maxDataWithProofsTxBytes +
+	MaxProofsCount*(RideV10MaxProofSize-LegacyMaxProofSize+1)
+
 // IssueWithProofs is a transaction to issue new asset, second version.
 type IssueWithProofs struct {
 	Type    TransactionType `json:"type"`
@@ -1893,6 +1898,18 @@ func (tx *ExchangeWithProofs) UnmarshalJSON(data []byte) (err error) {
 	if err != nil {
 		return errors.Wrap(err, "failed to unmarshal ExchangeWithProofs from JSON")
 	}
+	// Order proofs are parsed by ProofsV1 with the transaction proof limits, but they are always limited by
+	// LegacyMaxProofSize, as in Scala node.
+	for i, o := range []Order{orderUnmarshalHelper.Order1, orderUnmarshalHelper.Order2} {
+		if o == nil {
+			return errors.Errorf("failed to unmarshal ExchangeWithProofs from JSON: order%d is missing", i+1)
+		}
+		if p, pErr := o.GetProofs(); pErr == nil { // Unsigned OrderV1 has no proofs, nothing to check.
+			if vErr := validOrderProofs(p); vErr != nil {
+				return errors.Wrapf(vErr, "failed to unmarshal ExchangeWithProofs from JSON: order%d", i+1)
+			}
+		}
+	}
 
 	tx.Type = orderUnmarshalHelper.Type
 	tx.Version = orderUnmarshalHelper.Version
@@ -3505,9 +3522,9 @@ func (tx *DataWithProofs) MarshalToProtobuf(scheme Scheme) ([]byte, error) {
 }
 
 func (tx *DataWithProofs) UnmarshalFromProtobuf(data []byte) error {
-	if len(data) > maxDataWithProofsTxBytes {
+	if len(data) > maxPBDataWithProofsTxBytes {
 		return errors.Errorf("total size of DataWithProofs transaction is bigger than %d bytes",
-			maxDataWithProofsTxBytes,
+			maxPBDataWithProofsTxBytes,
 		)
 	}
 	t, err := TxFromProtobuf(data)
@@ -3527,8 +3544,10 @@ func (tx *DataWithProofs) MarshalSignedToProtobuf(scheme Scheme) ([]byte, error)
 }
 
 func (tx *DataWithProofs) UnmarshalSignedFromProtobuf(data []byte) error {
-	if len(data) > maxDataWithProofsTxBytes {
-		return errors.Errorf("total size of DataWithProofs transaction is bigger than %d bytes", maxDataWithProofsTxBytes)
+	if len(data) > maxPBDataWithProofsTxBytes {
+		return errors.Errorf("total size of DataWithProofs transaction is bigger than %d bytes",
+			maxPBDataWithProofsTxBytes,
+		)
 	}
 	t, err := SignedTxFromProtobuf(data)
 	if err != nil {
@@ -5342,8 +5361,10 @@ func (tx *InvokeExpressionTransactionWithProofs) ToProtobufSigned(scheme Scheme)
 // CommitToGenerationWithProofs is the transaction that every block generator should issue in order to participate in
 // the block generation process.
 // _Proof of BLS key possession_ is included in the transaction to prove that the generator owns the private key
-// corresponding to the public key that is used in the generation process. Content of fields `GenerationPeriodStart` and
-// `EndorserPublicKey` are concatenated and signed, the signature is included in the field `CommitmentSignature`.
+// corresponding to the public key that is used in the generation process. Content of fields `EndorserPublicKey` and
+// `GenerationPeriodStart` are concatenated and signed, the signature is included in the field `CommitmentSignature`.
+// Since the Finality Improvements rules (feature ProvenInference) the sender's public key is appended
+// to the signed message, see bls.BuildPoPMessage. The signature is verified by the transaction checker in the state.
 // Fee for this transaction is paid in Waves only.
 type CommitToGenerationWithProofs struct {
 	ID                    *crypto.Digest   `json:"id,omitempty"`
@@ -5442,13 +5463,8 @@ func (tx *CommitToGenerationWithProofs) Validate(_ TransactionValidationParams) 
 	if !validJVMInt(tx.GenerationPeriodStart) {
 		return tx, errors.New("generation period start is too big")
 	}
-	ok, err := bls.VerifyPoP(tx.EndorserPublicKey, tx.GenerationPeriodStart, tx.CommitmentSignature)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to verify commitment signature")
-	}
-	if !ok {
-		return nil, errors.New("invalid commitment signature")
-	}
+	// The commitment signature (BLS proof of possession) is verified by the transaction checker in the state,
+	// because the signed message depends on the activation of the Finality Improvements rules.
 	return tx, nil
 }
 

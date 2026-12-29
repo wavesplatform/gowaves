@@ -183,7 +183,7 @@ func TestExchangeVerifier(t *testing.T) {
 	const scheme = proto.MainNetScheme
 
 	t.Run("verify_tx", func(t *testing.T) {
-		err = verifyExchangeTransaction(&tx, scheme, true, true)
+		err = verifyExchangeTransaction(&tx, scheme, true, true, true, true)
 		assert.NoError(t, err)
 	})
 	t.Run("verify_first_order", func(t *testing.T) {
@@ -257,4 +257,231 @@ func TestExchangeVerifier(t *testing.T) {
 		assert.True(t, ok)
 		assert.NoError(t, vErr)
 	})
+}
+
+// TestExchangeVerifierInvalidSignatures breaks the signatures of an Exchange transaction one by one. A broken signature
+// is an error only if its own flag is set, whatever the other flags are.
+func TestExchangeVerifierInvalidSignatures(t *testing.T) {
+	const ts = 1
+	buyer, seller := newStrongAccount(t, "buyer"), newStrongAccount(t, "seller")
+	matcher := newStrongAccount(t, "matcher")
+	params := proto.TransactionValidationParams{Scheme: proto.CustomNetScheme}
+	const (
+		transaction = iota
+		firstOrder
+		secondOrder
+		none
+	)
+	for _, tc := range []struct {
+		name                  string
+		buyer, seller, signer wkAccount
+		broken                int
+		err                   string
+	}{
+		{"valid", buyer, seller, matcher, none, ""},
+		{"transaction", buyer, seller, matcher.withBrokenSignature(), transaction,
+			"Exchange tx signature verification failed"},
+		{"first order", buyer.withBrokenSignature(), seller, matcher, firstOrder,
+			"first Order signature verification failed"},
+		{"second order", buyer, seller.withBrokenSignature(), matcher, secondOrder,
+			"second Order signature verification failed"},
+	} {
+		orders := wkOrders{version: proto.OrderVersionV3, buyer: tc.buyer, seller: tc.seller, matcher: tc.signer}
+		tx := orders.exchange(t, testGlobal.asset0.assetID, ts)
+		for mask := range 1 << none { // All combinations of the flags.
+			isChecked := func(signature int) bool { return mask&(1<<signature) != 0 }
+			chTx, chOrd1, chOrd2 := isChecked(transaction), isChecked(firstOrder), isChecked(secondOrder)
+			expectedErr := ""
+			if isChecked(tc.broken) {
+				expectedErr = tc.err
+			}
+			t.Run(fmt.Sprintf("%s/%t %t %t", tc.name, chTx, chOrd1, chOrd2), func(t *testing.T) {
+				for _, rideV6Activated := range []bool{false, true} {
+					err := checkTx(tx, chTx, chOrd1, chOrd2, rideV6Activated, params)
+					assertErrorContainsOrNil(t, err, expectedErr)
+				}
+			})
+		}
+	}
+}
+
+// assertErrorContainsOrNil checks that there is no error if the expected text is empty.
+func assertErrorContainsOrNil(t *testing.T, err error, expected string) {
+	t.Helper()
+	if expected == "" {
+		assert.NoError(t, err)
+	} else {
+		assert.ErrorContains(t, err, expected)
+	}
+}
+
+// foCase is an Exchange transaction with its expected error, which is empty if the transaction is valid.
+type foCase struct {
+	name string
+	tx   func() proto.Transaction
+	err  string
+}
+
+// forgedOrdersCases makes transactions of the matcher with valid and forged orders of all versions.
+func forgedOrdersCases(t *testing.T, c *wkChain, matcher wkAccount) []foCase {
+	const signatureErr = "Order signature verification failed"
+	newCase := func(name string, orders wkOrders, err string) foCase {
+		orders.matcher = matcher
+		name = fmt.Sprintf("%s/V%d/sell first %t", name, orders.version, orders.sellFirst)
+		return foCase{name, func() proto.Transaction { return orders.exchange(t, c.asset, c.timestamp()) }, err}
+	}
+	valid, forged := c.trader, c.trader.withBrokenSignature()
+	cases := []foCase{
+		newCase("order checked by script", wkOrders{version: proto.OrderVersionV3,
+			buyer: c.verified.withBrokenSignature(), seller: valid}, ""),
+		{"forged Ethereum order", func() proto.Transaction { return c.ethExchange(matcher, true) }, signatureErr},
+	}
+	for v := proto.OrderVersionV1; v <= proto.OrderVersionV4; v++ {
+		for _, sellFirst := range []bool{false, true} {
+			if sellFirst && v == proto.OrderVersionV1 {
+				continue // Any order of the orders needs a newer version only.
+			}
+			cases = append(cases,
+				newCase("valid orders", wkOrders{version: v, buyer: valid, seller: valid, sellFirst: sellFirst}, ""),
+				newCase("forged buy order",
+					wkOrders{version: v, buyer: forged, seller: valid, sellFirst: sellFirst}, signatureErr),
+				newCase("forged sell order",
+					wkOrders{version: v, buyer: valid, seller: forged, sellFirst: sellFirst}, signatureErr),
+				newCase("both orders forged",
+					wkOrders{version: v, buyer: forged, seller: forged, sellFirst: sellFirst}, signatureErr),
+			)
+		}
+	}
+	return cases
+}
+
+// TestForgedOrdersInState applies Exchange transactions with forged orders to the state. A script of the matcher must
+// not turn off the checks of the orders of other accounts: anyone can be a matcher and trade assets of the others.
+func TestForgedOrdersInState(t *testing.T) {
+	c := newWKChain(t)
+	c.advanceTo(wkActivationHeight) // Ethereum orders are not allowed before Ride V6.
+	run := func(t *testing.T, matcher wkAccount) {
+		for _, tc := range forgedOrdersCases(t, c, matcher) {
+			t.Run(tc.name, func(t *testing.T) { c.checkFOCase(t, tc) })
+		}
+	}
+	t.Run("matcher without script", func(t *testing.T) { run(t, c.matcher) })
+	t.Run("matcher with script", func(t *testing.T) { run(t, c.verified) })
+}
+
+// checkFOCase validates the transaction for UTX and applies it in a block.
+func (c *wkChain) checkFOCase(t *testing.T, tc foCase) {
+	t.Helper()
+	assertErrorContainsOrNil(t, c.validateUTX(tc.tx()), tc.err)
+	expectedHeight := c.height()
+	if tc.err == "" {
+		expectedHeight++
+	}
+	assertErrorContainsOrNil(t, c.applyTxs(tc.tx()), tc.err)
+	assert.Equal(t, expectedHeight, c.height())
+}
+
+// checkFOTrade does the same as checkFOCase for an Exchange transaction with the given orders, and checks that the
+// asset goes from the seller to the buyer only if the transaction is valid. The buyer and the seller must be different.
+func (c *wkChain) checkFOTrade(t *testing.T, orders wkOrders, expectedErr string) {
+	t.Helper()
+	balance := func(a wkAccount) uint64 {
+		b, err := c.sm.AssetBalance(proto.NewRecipientFromAddress(a.addr), proto.AssetIDFromDigest(c.asset))
+		require.NoError(t, err)
+		return b
+	}
+	buyerBalance, sellerBalance := balance(orders.buyer), balance(orders.seller)
+	c.checkFOCase(t, foCase{
+		tx:  func() proto.Transaction { return orders.exchange(t, c.asset, c.timestamp()) },
+		err: expectedErr,
+	})
+	if expectedErr == "" {
+		buyerBalance++
+		sellerBalance--
+	}
+	assert.Equal(t, buyerBalance, balance(orders.buyer), "buyer")
+	assert.Equal(t, sellerBalance, balance(orders.seller), "seller")
+}
+
+// TestOrderRejectedByScriptInState checks that an order is rejected if the script of its sender returns false, whether
+// the signature of the order is valid or not. The same orders are accepted while the sender has no script.
+func TestOrderRejectedByScriptInState(t *testing.T) {
+	c := newWKChain(t)
+	sender := c.matcher // It only sends orders here, the matchers are other accounts.
+	c.mustApply(c.transfer(c.trader, sender.addr, *proto.NewOptionalAssetFromDigest(c.asset)))
+	run := func(t *testing.T, sender wkAccount, firstErr, secondErr string) {
+		for _, m := range []struct {
+			name    string
+			matcher wkAccount
+		}{{"matcher without script", c.trader}, {"matcher with script", c.verified}} {
+			for _, sellFirst := range []bool{false, true} {
+				buyErr, sellErr := firstErr, secondErr
+				if sellFirst {
+					buyErr, sellErr = secondErr, firstErr
+				}
+				t.Run(fmt.Sprintf("%s/sell first %t", m.name, sellFirst), func(t *testing.T) {
+					orders := wkOrders{version: proto.OrderVersionV3, matcher: m.matcher, sellFirst: sellFirst}
+					orders.buyer, orders.seller = sender, c.trader
+					c.checkFOTrade(t, orders, buyErr)
+					orders.buyer, orders.seller = c.trader, sender
+					c.checkFOTrade(t, orders, sellErr)
+				})
+			}
+		}
+	}
+	t.Run("without script", func(t *testing.T) { run(t, sender, "", "") })
+	c.mustApply(c.setScript(sender, `
+		{-# STDLIB_VERSION 5 #-}
+		{-# CONTENT_TYPE EXPRESSION #-}
+		{-# SCRIPT_TYPE ACCOUNT #-}
+		false`))
+	const firstErr, secondErr = "script failure on first order: account script on order",
+		"script failure on second order: account script on order"
+	t.Run("valid signature", func(t *testing.T) { run(t, sender, firstErr, secondErr) })
+	t.Run("wrong signature", func(t *testing.T) { run(t, sender.withBrokenSignature(), firstErr, secondErr) })
+}
+
+// TestMatcherIsOrderSenderInState applies Exchange transactions in which the matcher is also the sender of one order.
+// The script of the matcher replaces the checks of the transaction and of the matcher's own order, but not the check of
+// the other order. Without the script the transaction and both orders need valid signatures.
+func TestMatcherIsOrderSenderInState(t *testing.T) {
+	const (
+		txErr     = "Exchange tx signature verification failed"
+		firstErr  = "first Order signature verification failed"
+		secondErr = "second Order signature verification failed"
+	)
+	c := newWKChain(t)
+	c.mustApply(c.transfer(c.trader, c.matcher.addr, *proto.NewOptionalAssetFromDigest(c.asset)))
+	c.advanceTo(wkActivationHeight) // The key of the scripted matcher is weak, its script replaces this check too.
+	trader, forgedTrader := c.trader, c.trader.withBrokenSignature()
+	matcher, forgedMatcher := c.matcher, c.matcher.withBrokenSignature()
+	scripted, forgedScripted := c.verified, c.verified.withBrokenSignature()
+	for _, tc := range []struct {
+		name                string
+		matcher, own, other wkAccount // The signers of the transaction, of the matcher's order and of the other order.
+		ownFirstErr         string    // The expected error if the matcher's order is the first one.
+		otherFirstErr       string    // The expected error if the other order is the first one.
+	}{
+		{"without script/valid", matcher, matcher, trader, "", ""},
+		{"without script/wrong transaction", forgedMatcher, matcher, trader, txErr, txErr},
+		{"without script/wrong own order", matcher, forgedMatcher, trader, firstErr, secondErr},
+		{"without script/forged other order", matcher, matcher, forgedTrader, secondErr, firstErr},
+		{"with script/valid", scripted, scripted, trader, "", ""},
+		{"with script/wrong transaction and own order", forgedScripted, forgedScripted, trader, "", ""},
+		{"with script/forged other order", scripted, scripted, forgedTrader, secondErr, firstErr},
+	} {
+		for _, sellFirst := range []bool{false, true} {
+			buyErr, sellErr := tc.ownFirstErr, tc.otherFirstErr // The errors if the matcher buys and if it sells.
+			if sellFirst {
+				buyErr, sellErr = sellErr, buyErr
+			}
+			t.Run(fmt.Sprintf("%s/sell first %t", tc.name, sellFirst), func(t *testing.T) {
+				orders := wkOrders{version: proto.OrderVersionV3, matcher: tc.matcher, sellFirst: sellFirst}
+				orders.buyer, orders.seller = tc.own, tc.other
+				c.checkFOTrade(t, orders, buyErr)
+				orders.buyer, orders.seller = tc.other, tc.own
+				c.checkFOTrade(t, orders, sellErr)
+			})
+		}
+	}
 }

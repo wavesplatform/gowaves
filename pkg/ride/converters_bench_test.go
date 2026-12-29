@@ -333,7 +333,7 @@ func convBenchCommitToGeneration(tb testing.TB, f *convBenchFixture) *proto.Comm
 	require.NoError(tb, err)
 	blsPK, err := blsSK.PublicKey()
 	require.NoError(tb, err)
-	_, sig, err := bls.ProvePoP(blsSK, blsPK, periodStart)
+	_, sig, err := bls.ProvePoP(blsSK, blsPK, periodStart, nil)
 	require.NoError(tb, err)
 	tx := proto.NewUnsignedCommitToGenerationWithProofs(1, a.senderPK, periodStart, blsPK, sig, convBenchFee,
 		convBenchTimestamp)

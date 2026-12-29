@@ -607,6 +607,7 @@ func loadNonConfigTypes(res map[ast.LibraryVersion]map[string]Type) {
 		SimpleType{"DataTransaction"},
 		SimpleType{"CommitToGenerationTransaction"},
 	}}
+	res[ast.LibV10]["Transaction"] = res[ast.LibV9]["Transaction"]
 }
 
 func mustLoadDefaultTypes() map[ast.LibraryVersion]map[string]Type {

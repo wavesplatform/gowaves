@@ -46,6 +46,7 @@ const (
 	sponsorFeeTypeName                    = "SponsorFee"
 	sponsorFeeTransactionTypeName         = "SponsorFeeTransaction"
 	stringEntryTypeName                   = "StringEntry"
+	tdxQuoteReportTypeName                = "TdxQuoteReport"
 	transferTypeName                      = "Transfer"
 	transferSetTypeName                   = "TransferSet"
 	transferTransactionTypeName           = "TransferTransaction"
@@ -99,6 +100,8 @@ const (
 	matcherPublicKeyField      = "matcherPublicKey"
 	minSponsoredAssetFeeField  = "minSponsoredAssetFee"
 	minSponsoredFeeField       = "minSponsoredFee"
+	mrConfigIDField            = "mrConfigId"
+	mrTdField                  = "mrTd"
 	nameField                  = "name"
 	nonceField                 = "nonce"
 	orderTypeField             = "orderType"
@@ -113,7 +116,11 @@ const (
 	recipientField             = "recipient"
 	regularField               = "regular"
 	reissuableField            = "reissuable"
+	reportDataField            = "reportData"
 	rewardsField               = "rewards"
+	rtmr0Field                 = "rtmr0"
+	rtmr1Field                 = "rtmr1"
+	rtmr2Field                 = "rtmr2"
 	scriptField                = "script"
 	scriptedField              = "scripted"
 	sellMatcherFeeField        = "sellMatcherFee"
@@ -5312,6 +5319,98 @@ func (o rideCommitToGenerationTransaction) setProofs(proofs rideList) rideProven
 
 func (o rideCommitToGenerationTransaction) getProofs() rideList {
 	return o.proofs
+}
+
+//betteralign:check
+type rideTdxQuoteReport struct {
+	reportData rideByteVector
+	mrTd       rideByteVector
+	rtmr0      rideByteVector
+	rtmr1      rideByteVector
+	rtmr2      rideByteVector
+	mrConfigId rideByteVector
+}
+
+func newRideTdxQuoteReport(reportData rideByteVector, mrTd rideByteVector, rtmr0 rideByteVector, rtmr1 rideByteVector, rtmr2 rideByteVector, mrConfigId rideByteVector) rideTdxQuoteReport {
+	return rideTdxQuoteReport{
+		reportData: reportData,
+		mrTd:       mrTd,
+		rtmr0:      rtmr0,
+		rtmr1:      rtmr1,
+		rtmr2:      rtmr2,
+		mrConfigId: mrConfigId,
+	}
+}
+
+func (o rideTdxQuoteReport) instanceOf() string {
+	return "TdxQuoteReport"
+}
+
+func (o rideTdxQuoteReport) eq(other rideType) bool {
+	if oo, ok := other.(rideTdxQuoteReport); ok {
+		if !o.reportData.eq(oo.reportData) {
+			return false
+		}
+		if !o.mrTd.eq(oo.mrTd) {
+			return false
+		}
+		if !o.rtmr0.eq(oo.rtmr0) {
+			return false
+		}
+		if !o.rtmr1.eq(oo.rtmr1) {
+			return false
+		}
+		if !o.rtmr2.eq(oo.rtmr2) {
+			return false
+		}
+		if !o.mrConfigId.eq(oo.mrConfigId) {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+func (o rideTdxQuoteReport) get(prop string) (rideType, error) {
+	switch prop {
+	case "$instance":
+		return rideString("TdxQuoteReport"), nil
+	case "reportData":
+		return o.reportData, nil
+	case "mrTd":
+		return o.mrTd, nil
+	case "rtmr0":
+		return o.rtmr0, nil
+	case "rtmr1":
+		return o.rtmr1, nil
+	case "rtmr2":
+		return o.rtmr2, nil
+	case "mrConfigId":
+		return o.mrConfigId, nil
+	default:
+		return nil, errors.Errorf("type '%s' has no property '%s'", o.instanceOf(), prop)
+	}
+}
+
+func (o rideTdxQuoteReport) copy() rideType {
+	return newRideTdxQuoteReport(o.reportData, o.mrTd, o.rtmr0, o.rtmr1, o.rtmr2, o.mrConfigId)
+}
+
+func (o rideTdxQuoteReport) lines() []string {
+	r := make([]string, 0, 8)
+	r = append(r, "TdxQuoteReport(")
+	r = append(r, fieldLines("rtmr2", o.rtmr2.lines())...)
+	r = append(r, fieldLines("mrConfigId", o.mrConfigId.lines())...)
+	r = append(r, fieldLines("reportData", o.reportData.lines())...)
+	r = append(r, fieldLines("rtmr0", o.rtmr0.lines())...)
+	r = append(r, fieldLines("rtmr1", o.rtmr1.lines())...)
+	r = append(r, fieldLines("mrTd", o.mrTd.lines())...)
+	r = append(r, ")")
+	return r
+}
+
+func (o rideTdxQuoteReport) String() string {
+	return strings.Join(o.lines(), "\n")
 }
 
 func resetProofs(obj rideType) error {

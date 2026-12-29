@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -150,10 +151,21 @@ func TestNodeApi_WavesRegularBalanceByAddress(t *testing.T) {
 }
 
 func TestNodeApi_TransactionSignCommitToGeneration(t *testing.T) {
+	const height = 252
+	for _, senderBound := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sender-bound=%t", senderBound), func(t *testing.T) {
+			testNodeAPITransactionSignCommitToGeneration(t, height, senderBound)
+		})
+	}
+}
+
+func testNodeAPITransactionSignCommitToGeneration(t *testing.T, height proto.Height, senderBound bool) {
 	st := state.NewMockState(t)
 	st.EXPECT().IsActivated(int16(settings.DeterministicFinality)).Return(true, nil).Maybe()
 	st.EXPECT().ActivationHeight(int16(settings.DeterministicFinality)).Return(proto.Height(1), nil).Maybe()
-	st.EXPECT().Height().Return(proto.Height(252), nil).Maybe()
+	st.EXPECT().Height().Return(height, nil).Maybe()
+	// The form of the proof is selected at the height of the next block.
+	st.EXPECT().IsProvenInferenceActiveAtHeight(height+1).Return(senderBound, nil).Maybe()
 
 	w := newTestWallet(t)
 
@@ -203,8 +215,44 @@ func TestNodeApi_TransactionSignCommitToGeneration(t *testing.T) {
 			assert.EqualValues(t, 1, signed.Version)
 			assert.Equal(t, w.blsPk, signed.EndorserPublicKey)
 			assert.Equal(t, test.expectedStart, signed.GenerationPeriodStart)
+
+			// The proof is bound to the sender only if the Finality Improvements rules are on at the next height.
+			ok, vErr := bls.VerifyPoP(signed.EndorserPublicKey, signed.GenerationPeriodStart, &w.pk,
+				signed.CommitmentSignature)
+			require.NoError(t, vErr)
+			assert.Equal(t, senderBound, ok)
+			ok, vErr = bls.VerifyPoP(signed.EndorserPublicKey, signed.GenerationPeriodStart, nil,
+				signed.CommitmentSignature)
+			require.NoError(t, vErr)
+			assert.Equal(t, !senderBound, ok)
 		})
 	}
+}
+
+func TestNodeApi_TransactionSignCommitToGenerationFinalityImprovementsCheckFailure(t *testing.T) {
+	const height = 252
+	st := state.NewMockState(t)
+	st.EXPECT().IsActivated(int16(settings.DeterministicFinality)).Return(true, nil).Maybe()
+	st.EXPECT().ActivationHeight(int16(settings.DeterministicFinality)).Return(proto.Height(1), nil).Maybe()
+	st.EXPECT().Height().Return(height, nil).Maybe()
+	st.EXPECT().IsProvenInferenceActiveAtHeight(proto.Height(height+1)).
+		Return(false, errors.New("state failure")).Once()
+
+	app, err := NewApp("", nil, services.Services{
+		State:  st,
+		Scheme: proto.MainNetScheme,
+		Wallet: newTestWallet(t),
+	}, &settings.BlockchainSettings{GenerationPeriod: 100})
+	require.NoError(t, err)
+	api := NewNodeAPI(app, st)
+
+	body := `{"type":19,"sender":"3JbGqxNqwBfwnCbzLbo4HwjA9NR1wDjrRTr","version":1}`
+	req := httptest.NewRequest(http.MethodPost, "/transactions/sign", strings.NewReader(body))
+	resp := httptest.NewRecorder()
+	aErr := api.transactionSign(resp, req)
+	require.Error(t, aErr)
+	assert.ErrorContains(t, aErr, "failed to check Proven Inference activation: state failure")
+	assert.Empty(t, resp.Body.Bytes())
 }
 
 type testWallet struct {

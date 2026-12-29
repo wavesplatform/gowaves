@@ -83,6 +83,10 @@ func constantsV9() map[string]constantDescription {
 	return constantsV8()
 }
 
+func constantsV10() map[string]constantDescription {
+	return constantsV9()
+}
+
 func createConstants(cd *Coder, ver string, c map[string]constantDescription) {
 	keys := make([]string, 0, len(c))
 	for k := range c {
@@ -169,6 +173,7 @@ func GenerateConstants(fn string) {
 	createConstants(cd, "V7", constantsV7())
 	createConstants(cd, "V8", constantsV8())
 	createConstants(cd, "V9", constantsV9())
+	createConstants(cd, "V10", constantsV10())
 	createConstructors(cd, constantsV4())
 
 	if err := cd.Save(fn); err != nil {

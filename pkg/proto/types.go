@@ -1237,6 +1237,25 @@ func (o OrderV2) GetMatcherFeeAsset() OptionalAsset {
 	return OptionalAsset{}
 }
 
+// validOrderProofs checks order proofs, which are always limited by LegacyMaxProofSize.
+// See isValid method in com/wavesplatform/transaction/assets/exchange/Order.scala.
+func validOrderProofs(p *ProofsV1) error {
+	if err := p.ValidSize(LegacyMaxProofSize); err != nil {
+		return errors.Wrap(err, "invalid order proofs")
+	}
+	return nil
+}
+
+func (o *OrderV2) Valid() (bool, error) {
+	if ok, err := o.OrderBody.Valid(); !ok {
+		return false, err
+	}
+	if err := validOrderProofs(o.Proofs); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (o OrderV2) GetProofs() (*ProofsV1, error) {
 	return o.Proofs, nil
 }
@@ -1468,6 +1487,16 @@ func (o OrderV3) GetMatcherFee() uint64 {
 
 func (o OrderV3) GetMatcherFeeAsset() OptionalAsset {
 	return o.MatcherFeeAsset
+}
+
+func (o *OrderV3) Valid() (bool, error) {
+	if ok, err := o.OrderBody.Valid(); !ok {
+		return false, err
+	}
+	if err := validOrderProofs(o.Proofs); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (o OrderV3) GetProofs() (*ProofsV1, error) {
@@ -1855,6 +1884,9 @@ func (o *OrderV4) Valid() (bool, error) {
 	if ok, err := o.OrderBody.Valid(); !ok {
 		return false, err
 	}
+	if err := validOrderProofs(o.Proofs); err != nil {
+		return false, err
+	}
 	if l := o.Attachment.Size(); l > MaxAttachmentSize {
 		return false, errors.Errorf("attachment size should be <= %d bytes, got %d", MaxAttachmentSize, l)
 	}
@@ -2115,11 +2147,29 @@ func (o *EthereumOrderV4) buildEthereumOrderV4TypedData(scheme Scheme) ethereumT
 }
 
 const (
-	proofsVersion  byte = 1
-	proofsMinLen        = 1 + 2
-	proofsMaxCount      = 8
-	proofMaxSize        = 64
+	proofsVersion byte = 1
+	proofsMinLen       = 1 + 2
 )
+
+const (
+	// MaxProofsCount is the maximum number of proofs in a proofs collection.
+	MaxProofsCount = 8
+	// LegacyMaxProofSize is the maximum size of a single proof in bytes before Ride V10 activation.
+	// Order proofs are always limited by this size.
+	LegacyMaxProofSize = 64
+	// RideV10MaxProofSize is the maximum size of a single transaction proof in bytes after Ride V10 activation.
+	// It equals to the size of ML-DSA-87 signature. This limit is also the static limit checked during parsing.
+	RideV10MaxProofSize = 4627
+)
+
+// maxProofBase58Length is the maximum length of a Base58 string of a proof in JSON.
+// It is the default Base58 decoding limit of Scala node, see Base58.defaultDecodeLimit.
+const maxProofBase58Length = 192
+
+// maxProofBase64Length is the maximum length of a Base64 string (without prefix) of a proof in JSON,
+// the length of padded Base64 encoding of RideV10MaxProofSize bytes.
+// See maxProofBase64Length in com/wavesplatform/api/http/requests/package.scala.
+var maxProofBase64Length = base64.StdEncoding.EncodedLen(RideV10MaxProofSize) //nolint:gochecknoglobals // constant
 
 // ProofsV1 is a collection of proofs.
 type ProofsV1 struct {
@@ -2158,24 +2208,84 @@ func (p ProofsV1) String() string {
 	return sb.String()
 }
 
-// MarshalJSON writes the proofs to JSON.
+// MarshalJSON writes the proofs to JSON. A proof shorter than 1024 bytes is written as Base58 string,
+// a longer one as Base64 string with "base64:" prefix, as Scala ByteStr.toString does.
+//
+// Note that a proof between about 141 and 1023 bytes is written as Base58 string longer than
+// maxProofBase58Length characters, so it can't be read back. This is the same in Scala node.
 func (p ProofsV1) MarshalJSON() ([]byte, error) {
-	return json.Marshal(p.Proofs)
+	if p.Proofs == nil {
+		return json.Marshal(p.Proofs)
+	}
+	vs := make([]ByteVector, len(p.Proofs))
+	for i, proof := range p.Proofs {
+		vs[i] = ByteVector(proof)
+	}
+	return json.Marshal(vs)
 }
 
-// UnmarshalJSON reads the proofs from JSON.
+// UnmarshalJSON reads the proofs from JSON array of strings. A string with "base64:" prefix is decoded as Base64
+// string of at most maxProofBase64Length characters, any other string is decoded as Base58 string of at most
+// maxProofBase58Length characters. See proofsReads in com/wavesplatform/api/http/requests/package.scala.
 func (p *ProofsV1) UnmarshalJSON(value []byte) error {
-	var tmp []B58Bytes
-	err := json.Unmarshal(value, &tmp)
-	if err != nil {
+	var tmp []string
+	if err := json.Unmarshal(value, &tmp); err != nil {
 		return errors.Wrap(err, "failed to unmarshal ProofsV1 from JSON")
 	}
+	if c := len(tmp); c > MaxProofsCount {
+		return errors.Errorf("failed to unmarshal ProofsV1 from JSON: too many proofs (%d), only %d allowed",
+			c, MaxProofsCount)
+	}
+	proofs := make([]B58Bytes, len(tmp))
+	for i, s := range tmp {
+		b, err := decodeProofString(s)
+		if err != nil {
+			return errors.Wrapf(err, "failed to unmarshal ProofsV1 from JSON: invalid proof #%d", i)
+		}
+		proofs[i] = b
+	}
 	p.Version = proofsVersion
-	p.Proofs = tmp
+	p.Proofs = proofs
 	if err := p.Valid(); err != nil {
 		return errors.Wrap(err, "failed to unmarshal ProofsV1 from JSON")
 	}
 	return nil
+}
+
+// decodeProofString decodes a single proof from its JSON string form.
+func decodeProofString(s string) ([]byte, error) {
+	if after, ok := strings.CutPrefix(s, base64EncodingPrefix); ok {
+		if l := len(after); l > maxProofBase64Length {
+			return nil, errors.Errorf("Base64 string is longer than %d characters", maxProofBase64Length)
+		}
+		// Scala Base64.decode strips the prefix once more, so "base64:base64:..." is accepted.
+		after = strings.TrimPrefix(after, base64EncodingPrefix)
+		// Java Base64 decoder used by Scala node accepts both padded and unpadded input and rejects line breaks,
+		// which Go decoder silently skips.
+		if strings.ContainsAny(after, "\r\n") {
+			return nil, errors.New("failed to decode Base64 string: unexpected line break")
+		}
+		enc := base64.StdEncoding
+		if len(after)%4 != 0 {
+			enc = base64.RawStdEncoding
+		}
+		b, err := enc.DecodeString(after)
+		if err != nil {
+			return nil, errors.Wrap(err, "failed to decode Base64 string")
+		}
+		return b, nil
+	}
+	if l := len(s); l > maxProofBase58Length {
+		return nil, errors.Errorf("Base58 string is longer than %d characters", maxProofBase58Length)
+	}
+	if s == "" {
+		return []byte{}, nil
+	}
+	b, err := base58.Decode(s)
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to decode Base58 string")
+	}
+	return b, nil
 }
 
 // MarshalBinary writes the proofs to its binary form.
@@ -2231,16 +2341,23 @@ func (p *ProofsV1) UnmarshalBinary(data []byte) error {
 	}
 	data = data[1:]
 	n := int(binary.BigEndian.Uint16(data))
-	if n > proofsMaxCount {
-		return errors.Errorf("too many proofs in ProofsV1, expected no more than %d, received %d", proofsMaxCount, n)
+	if n > MaxProofsCount {
+		return errors.Errorf("too many proofs in ProofsV1, expected no more than %d, received %d", MaxProofsCount, n)
 	}
 	data = data[2:]
-	for range n {
+	p.Proofs = make([]B58Bytes, 0, n)
+	for i := range n {
+		if l := len(data); l < 2 {
+			return errors.Errorf("not enough data for proof #%d length, expected 2 bytes, received %d", i, l)
+		}
 		el := binary.BigEndian.Uint16(data)
-		if el > proofMaxSize {
-			return errors.Errorf("proof size %d bytes exceeds maximum allowed %d", el, proofMaxSize)
+		if el > RideV10MaxProofSize {
+			return &ProofTooLargeError{Max: RideV10MaxProofSize, Actual: int(el)}
 		}
 		data = data[2:]
+		if l := len(data); l < int(el) {
+			return errors.Errorf("not enough data for proof #%d, expected %d bytes, received %d", i, el, l)
+		}
 		pr := make([]byte, el)
 		copy(pr, data[0:el])
 		data = data[el:]
@@ -2289,19 +2406,42 @@ func (p *ProofsV1) BinarySize() int {
 	return proofsMinLen + pl
 }
 
+// Valid checks the proofs version, count and the static (parse-time) limit of a single proof size,
+// which is RideV10MaxProofSize.
 func (p *ProofsV1) Valid() error {
 	if v := p.Version; v != proofsVersion {
 		return errors.Errorf("invalid proofs version %d", v)
 	}
-	if c := len(p.Proofs); c > proofsMaxCount {
-		return errors.Errorf("invalid proofs count %d", c)
+	return p.ValidSize(RideV10MaxProofSize)
+}
+
+// ValidSize checks the proofs count and that every proof is not larger than maxProofSize bytes.
+// The proofs version is not checked.
+func (p *ProofsV1) ValidSize(maxProofSize int) error {
+	if p == nil {
+		return nil
 	}
-	for i, proof := range p.Proofs {
-		if s := len(proof); s > proofMaxSize {
-			return errors.Errorf("proof #%d has invalid size %d", i, s)
-		}
+	if c := len(p.Proofs); c > MaxProofsCount {
+		return errors.Errorf("too many proofs (%d), only %d allowed", c, MaxProofsCount)
+	}
+	biggest := 0
+	for _, proof := range p.Proofs {
+		biggest = max(biggest, len(proof))
+	}
+	if biggest > maxProofSize {
+		return &ProofTooLargeError{Max: maxProofSize, Actual: biggest}
 	}
 	return nil
+}
+
+// ProofTooLargeError is returned when the biggest proof exceeds the allowed size.
+type ProofTooLargeError struct {
+	Max    int // The allowed size of a single proof in bytes.
+	Actual int // The size of the biggest proof in bytes.
+}
+
+func (e *ProofTooLargeError) Error() string {
+	return fmt.Sprintf("too large proof (%d), must be max %d bytes", e.Actual, e.Max)
 }
 
 // IsSimpleSigned performs basics checks of signature correctness.

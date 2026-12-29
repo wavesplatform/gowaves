@@ -2583,6 +2583,53 @@
           "set_proofs": true
         }
       ]
+    },
+    {
+      "name": "TdxQuoteReport",
+      "skip_constructor": true,
+      "actions": [
+        {
+          "version": 10,
+          "fields": [
+            {
+              "name": "reportData",
+              "type": "ByteVector",
+              "order": 2,
+              "constructorOrder": 0
+            },
+            {
+              "name": "mrTd",
+              "type": "ByteVector",
+              "order": 5,
+              "constructorOrder": 1
+            },
+            {
+              "name": "rtmr0",
+              "type": "ByteVector",
+              "order": 3,
+              "constructorOrder": 2
+            },
+            {
+              "name": "rtmr1",
+              "type": "ByteVector",
+              "order": 4,
+              "constructorOrder": 3
+            },
+            {
+              "name": "rtmr2",
+              "type": "ByteVector",
+              "order": 0,
+              "constructorOrder": 4
+            },
+            {
+              "name": "mrConfigId",
+              "type": "ByteVector",
+              "order": 1,
+              "constructorOrder": 5
+            }
+          ]
+        }
+      ]
     }
   ]
 }

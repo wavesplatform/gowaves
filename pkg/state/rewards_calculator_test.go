@@ -49,7 +49,8 @@ func makeMockFeaturesStateForRewardsCalc(t *testing.T, features ...settings.Feat
 				settings.SmartAssets, settings.SmartAccountTrading, settings.Ride4DApps, settings.OrderV3,
 				settings.ReducedNFTFee, settings.BlockReward, settings.BlockV5, settings.RideV5, settings.RideV6,
 				settings.ConsensusImprovements, settings.LightNode, settings.BoostBlockReward,
-				settings.DeterministicFinality, settings.InvokeExpression:
+				settings.DeterministicFinality, settings.ProvenInference,
+				settings.InvokeExpression:
 				return false
 			default:
 				panic(fmt.Sprintf("unknown feature ID %d", featureID))
@@ -626,4 +627,172 @@ func TestFeature26RewardCalculationWithSingleAddress(t *testing.T) {
 		expected := makeRewards(t, gen, uint64(20_0000_0000))
 		assert.ElementsMatch(t, expected, actual)
 	})
+}
+
+// featureAtHeight is a feature with its activation height.
+type featureAtHeight struct {
+	feature settings.Feature
+	height  proto.Height
+}
+
+// newTestRewardsCalculatorWithHeights creates the calculator with the features activated at the given
+// heights, the features that are not listed are not activated.
+func newTestRewardsCalculatorWithHeights(t *testing.T, features ...featureAtHeight) *rewardCalculator {
+	heights := make(map[settings.Feature]proto.Height, len(features))
+	for _, f := range features {
+		heights[f.feature] = f.height
+	}
+	mf := NewMockFeaturesState(t)
+	mf.EXPECT().newestIsActivatedAtHeight(mock.Anything, mock.Anything).RunAndReturn(
+		func(featureID int16, height uint64) bool {
+			activationHeight, ok := heights[settings.Feature(featureID)]
+			return ok && height >= activationHeight
+		}).Maybe()
+	mf.EXPECT().newestActivationHeight(mock.Anything).RunAndReturn(func(featureID int16) (uint64, error) {
+		activationHeight, ok := heights[settings.Feature(featureID)]
+		if !ok {
+			return 0, keyvalue.ErrNotFound
+		}
+		return activationHeight, nil
+	}).Maybe()
+	sets := settings.MustTestNetSettings()
+	sets.MinXTNBuyBackPeriod = 3000
+	sets.BlockRewardBoostPeriod = 1000
+	return newRewardsCalculator(sets, mf)
+}
+
+func TestFeature27Shares(t *testing.T) {
+	const (
+		activationHeight = 6000
+		waves            = proto.PriceConstant
+	)
+	c := newTestRewardsCalculatorWithHeights(t,
+		featureAtHeight{settings.ProvenInference, activationHeight},
+	)
+	for _, test := range []struct {
+		name            string
+		reward          uint64
+		daoTaken        bool
+		xtnBuybackTaken bool
+		expected        rewardShares
+	}{
+		{"zero reward", 0, true, true, rewardShares{}},
+		{"below the guaranteed miner reward", 7 * waves, true, true, rewardShares{miner: 7 * waves}},
+		{"guaranteed miner reward", 8 * waves, true, true, rewardShares{miner: 8 * waves}},
+		{"below the full reward", 19 * waves, true, true,
+			rewardShares{miner: 8 * waves, dao: 10 * waves, xtnBuyback: 1 * waves}},
+		{"full reward", 30 * waves, true, true,
+			rewardShares{miner: 8 * waves, dao: 20 * waves, xtnBuyback: 2 * waves}},
+		{"above the full reward", 41 * waves, true, true,
+			rewardShares{miner: 19 * waves, dao: 20 * waves, xtnBuyback: 2 * waves}},
+		// The remainder of 12 WAVES is divided by 11 first (1_0909_0909) and multiplied after, the
+		// truncated wavelet goes to the miner.
+		{"remainder is not divisible by 11", 20 * waves, true, true,
+			rewardShares{miner: 8_0000_0001, dao: 10_9090_9090, xtnBuyback: 1_0909_0909}},
+		// Multiplication before the division would give 9 wavelets to the DAO address.
+		{"remainder of 10 wavelets", 8*waves + 10, true, true, rewardShares{miner: 8*waves + 10}},
+		{"full reward without DAO", 30 * waves, false, true,
+			rewardShares{miner: 28 * waves, xtnBuyback: 2 * waves}},
+		{"full reward without XTN buy-back", 30 * waves, true, false,
+			rewardShares{miner: 10 * waves, dao: 20 * waves}},
+		{"full reward without addresses", 30 * waves, false, false, rewardShares{miner: 30 * waves}},
+		{"below the full reward without DAO", 19 * waves, false, true,
+			rewardShares{miner: 18 * waves, xtnBuyback: 1 * waves}},
+		{"below the full reward without XTN buy-back", 19 * waves, true, false,
+			rewardShares{miner: 9 * waves, dao: 10 * waves}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.expected,
+				c.shares(activationHeight, test.reward, test.daoTaken, test.xtnBuybackTaken))
+			// Neither feature 19 nor feature 20 is active, so the miner takes everything before feature 27.
+			assert.Equal(t, rewardShares{miner: test.reward},
+				c.shares(activationHeight-1, test.reward, test.daoTaken, test.xtnBuybackTaken))
+		})
+	}
+}
+
+// TestFeature27WithOtherFeatures checks that the split of feature 27 does not depend on the state of
+// features 19, 20, 23 and 26, and that it does not change the rules before its activation.
+func TestFeature27WithOtherFeatures(t *testing.T) {
+	const activationHeight = 6000
+	gen, err := proto.NewAddressFromString(testAddr)
+	require.NoError(t, err)
+
+	others := []featureAtHeight{
+		{settings.BlockRewardDistribution, 1000},
+		{settings.CappedRewards, 2000},
+		{settings.XTNBuyBackCessation, 3000},
+		{settings.BoostBlockReward, 4000},
+		{settings.AdjustedBlockRewardDistribution, 5000},
+	}
+	for mask := range 1 << len(others) {
+		features := make([]featureAtHeight, 0, len(others)+1)
+		name := "27"
+		for i, o := range others {
+			if mask&(1<<i) != 0 {
+				features = append(features, o)
+				name += fmt.Sprintf("+%d", o.feature)
+			}
+		}
+		t.Run(name, func(t *testing.T) {
+			before := newTestRewardsCalculatorWithHeights(t, features...)
+			c := newTestRewardsCalculatorWithHeights(t,
+				append(features, featureAtHeight{settings.ProvenInference, activationHeight})...)
+			// The boost period covers all the checked heights.
+			before.settings.BlockRewardBoostPeriod = 100_000
+			c.settings.BlockRewardBoostPeriod = 100_000
+
+			for _, h := range []proto.Height{999, 1000, 2000, 3000, 4000, 5000, activationHeight - 1} {
+				expected, bErr := before.calculateRewards(gen, h, 30_0000_0000)
+				require.NoError(t, bErr)
+				actual, cErr := c.calculateRewards(gen, h, 30_0000_0000)
+				require.NoError(t, cErr)
+				assert.Equal(t, expected, actual, "height %d", h)
+			}
+
+			// With feature 19 the buy-back period of 3000 blocks is over at height 4000, without it the
+			// period starts at the activation of feature 27.
+			has19 := c.activatedAt(settings.BlockRewardDistribution, activationHeight)
+			has21 := c.activatedAt(settings.XTNBuyBackCessation, activationHeight)
+			for _, h := range []proto.Height{activationHeight, activationHeight + 2999, activationHeight + 3000} {
+				expected := makeTestNetRewards(t, gen, 8_0000_0000, 20_0000_0000, 2_0000_0000)
+				if has21 && (has19 || h >= activationHeight+3000) {
+					expected = makeTestNetRewards(t, gen, 10_0000_0000, 20_0000_0000)
+				}
+				actual, cErr := c.calculateRewards(gen, h, 30_0000_0000)
+				require.NoError(t, cErr)
+				assert.Equal(t, expected, actual, "height %d", h)
+			}
+		})
+	}
+}
+
+func TestFeature27XTNBuybackPeriodWithLaterFeature19(t *testing.T) {
+	c := newTestRewardsCalculatorWithHeights(t,
+		featureAtHeight{settings.ProvenInference, 1000},
+		featureAtHeight{settings.BlockRewardDistribution, 2000},
+		featureAtHeight{settings.XTNBuyBackCessation, 500},
+	)
+	// The period of 3000 blocks is counted from feature 27, the earlier of the two.
+	assert.False(t, c.isXTNBuybackCeased(3000))
+	assert.False(t, c.isXTNBuybackCeased(3999))
+	assert.True(t, c.isXTNBuybackCeased(4000))
+}
+
+// TestFeature27XTNShareGoesToMinerAfterBuybackCeases is a port of the Scala test "gives the XTN share to
+// the miner after buyback ceases".
+func TestFeature27XTNShareGoesToMinerAfterBuybackCeases(t *testing.T) {
+	gen, err := proto.NewAddressFromString(testAddr)
+	require.NoError(t, err)
+	c := newTestRewardsCalculatorWithHeights(t,
+		featureAtHeight{settings.BlockRewardDistribution, 0},
+		featureAtHeight{settings.CappedRewards, 0},
+		featureAtHeight{settings.XTNBuyBackCessation, 0},
+		featureAtHeight{settings.ProvenInference, 2},
+		featureAtHeight{settings.AdjustedBlockRewardDistribution, 8},
+	)
+	c.settings.MinXTNBuyBackPeriod = 0
+	actual, err := c.calculateRewards(gen, 2, 30_0000_0000)
+	require.NoError(t, err)
+	assert.Equal(t, makeTestNetRewards(t, gen, 10_0000_0000, 20_0000_0000), actual)
 }

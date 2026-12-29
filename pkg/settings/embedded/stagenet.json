@@ -58,6 +58,7 @@
   "light_node_block_fields_absence_interval": 1000,
   "generation_period": 1000,
   "max_endorsements": 32,
+  "hearth_registry_address": "3MWSH3yxv6ctdL1hDPrbzFi5mg2Drhwp7hv",
   "type": 2,
   "genesis": {
     "id": null,

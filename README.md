@@ -173,7 +173,9 @@ Send the transaction to the network:
 ### What's done
 
 * Full blockchain support of Waves Protocol version 1.4
-* Full support of RIDE version 6
+* Full support of RIDE version 10
+* Deterministic Finality (feature 25)
+* Proven Inference (feature 27): Ride V10, Finality Improvements, Work Boost, block reward of 30 WAVES and lower voting threshold; it also activates feature 25
 * Full support of gRPC API
 * Full support of Metamask API
 * Block generation
@@ -184,6 +186,7 @@ Send the transaction to the network:
 ### Known issues
 
 * Reduced REST API, only few methods are available
+* Compatibility of feature 27 "Proven Inference" with the Scala node is still being verified, don't vote for it on public networks yet
 
 ### Future plans
 

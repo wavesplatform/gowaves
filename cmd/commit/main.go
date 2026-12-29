@@ -9,6 +9,7 @@ import (
 	"os"
 	"unicode"
 
+	"github.com/wavesplatform/gowaves/pkg/crypto"
 	"github.com/wavesplatform/gowaves/pkg/crypto/bls"
 	"github.com/wavesplatform/gowaves/pkg/proto"
 )
@@ -30,20 +31,36 @@ func run() error {
 		return err
 	}
 
+	tx, err := buildTransaction(cfg)
+	if err != nil {
+		return err
+	}
+	if jsErr := json.NewEncoder(os.Stdout).Encode(tx); jsErr != nil {
+		return fmt.Errorf("failed to encode transaction to JSON: %w", jsErr)
+	}
+	return nil
+}
+
+// buildTransaction creates the unsigned CommitToGeneration transaction with the proof of possession of the BLS key
+// derived from the Waves private key. The proof is bound to the sender if requested by the configuration.
+func buildTransaction(cfg config) (*proto.CommitToGenerationWithProofs, error) {
 	bSK, err := bls.GenerateSecretKey(cfg.sk.Bytes(), bls.WithNoPreHash())
 	if err != nil {
-		return fmt.Errorf("failed to derive BLS secret key: %w", err)
+		return nil, fmt.Errorf("failed to derive BLS secret key: %w", err)
 	}
 	bPK, err := bSK.PublicKey()
 	if err != nil {
-		return fmt.Errorf("failed to derive BLS public key: %w", err)
+		return nil, fmt.Errorf("failed to derive BLS public key: %w", err)
 	}
-	_, cs, err := bls.ProvePoP(bSK, bPK, cfg.height)
+	var popSender *crypto.PublicKey
+	if cfg.bindPoPToSender {
+		popSender = &cfg.pk
+	}
+	_, cs, err := bls.ProvePoP(bSK, bPK, cfg.height, popSender)
 	if err != nil {
-		return fmt.Errorf("failed to create proof of possession: %w", err)
+		return nil, fmt.Errorf("failed to create proof of possession: %w", err)
 	}
-
-	tx := proto.NewUnsignedCommitToGenerationWithProofs(
+	return proto.NewUnsignedCommitToGenerationWithProofs(
 		proto.MaxCommitToGenerationTransactionVersion,
 		cfg.pk,
 		cfg.height,
@@ -51,11 +68,7 @@ func run() error {
 		cs,
 		cfg.fee,
 		cfg.timestamp,
-	)
-	if jsErr := json.NewEncoder(os.Stdout).Encode(tx); jsErr != nil {
-		return fmt.Errorf("failed to encode transaction to JSON: %w", jsErr)
-	}
-	return nil
+	), nil
 }
 
 func capitalize(str string) string {

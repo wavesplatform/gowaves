@@ -63,8 +63,8 @@ type WavesBalanceProfile struct {
 	LeaseIn    int64
 	LeaseOut   int64
 	Deposit    uint64
-	Generating uint64
-	Challenged bool // if Challenged true, the account considered as challenged at the current height.
+	Generating uint64 // The balance before the boost, see EnrichedSmartState.BoostNewestGeneratingBalance.
+	Challenged bool   // if Challenged true, the account considered as challenged at the current height.
 }
 
 // EffectiveBalance returns effective balance with checking for account challenging.
@@ -119,6 +119,11 @@ func (bp *WavesBalanceProfile) ToFullWavesBalance() (*proto.FullWavesBalance, er
 	}, nil
 }
 
+// ChangedDataEntryGetter returns the data entry of the account that was changed by the running script and is not in
+// the state yet. The result is not ok if the script didn't change the entry. For a deleted entry the result is
+// *proto.DeleteDataEntry.
+type ChangedDataEntryGetter func(addr proto.WavesAddress, key string) (entry proto.DataEntry, ok bool)
+
 // SmartState is a part of state used by smart contracts.
 
 type SmartState interface {
@@ -157,6 +162,14 @@ type SmartState interface {
 	NewestFullAssetInfo(assetID crypto.Digest) (*proto.FullAssetInfo, error)
 	NewestScriptByAsset(assetID crypto.Digest) (*ast.Tree, error)
 	NewestBlockInfoByHeight(height proto.Height) (*proto.BlockInfo, error)
+	// NewestGenerationPeriodOf returns the first and the last height of the generation period that contains
+	// the given height. The result is not ok if feature DeterministicFinality is neither activated nor scheduled by
+	// the approval of feature 25 or 27, or if the height is below its activation height.
+	NewestGenerationPeriodOf(height proto.Height) (start, end proto.Height, ok bool, err error)
+	// NewestIsCommittedGenerator reports whether the address committed to generate blocks in the generation period
+	// that contains the given height. Only the heights of the current and the next generation periods are answered,
+	// the current period is the period of the block being applied.
+	NewestIsCommittedGenerator(addr proto.WavesAddress, height proto.Height) (bool, error)
 
 	EstimatorVersion() (int, error)
 	IsNotFound(err error) bool
@@ -177,7 +190,16 @@ type EnrichedSmartState interface {
 	// For example, for the block validation we are use min effective balance of the account from height 1 to 1000.
 	// This function uses heights from 2 to 1001, where 1001 is the height of the applying block.
 	// All changes of effective balance during the applying block are affecting the generating balance.
+	//
+	// The generating balance doesn't include the boost by the recorded work, because the running script may lower
+	// the balance first. BoostNewestGeneratingBalance must be applied to the result.
 	WavesBalanceProfile(id proto.AddressID) (*WavesBalanceProfile, error)
+
+	// BoostNewestGeneratingBalance increases the generating balance, which the caller made from the result of
+	// WavesBalanceProfile, by the account's share of the recorded work (feature ProvenInference).
+	// The balance is returned as is if the feature is not active or no work is recorded.
+	// The entries given by changed replace the entries of the state, changed is nil if only the state must be used.
+	BoostNewestGeneratingBalance(id proto.AddressID, balance uint64, changed ChangedDataEntryGetter) (uint64, error)
 
 	// NewestAssetBalanceByAddressID returns the most actual asset balance by given proto.AddressID and
 	// assets crypto.Digest.

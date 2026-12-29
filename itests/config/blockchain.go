@@ -10,6 +10,7 @@ import (
 
 	"github.com/wavesplatform/gowaves/pkg/proto"
 	"github.com/wavesplatform/gowaves/pkg/settings"
+	"github.com/wavesplatform/gowaves/pkg/util/common"
 	"github.com/wavesplatform/gowaves/pkg/util/genesis_generator"
 )
 
@@ -44,12 +45,14 @@ func NewRewardAddresses(daoAddress, xtnAddress string) (RewardAddresses, error) 
 // This configuration is used both for building Scala and Go configuration files.
 // Also, it's used to produce a Docker container run configurations for both nodes.
 type BlockchainConfig struct {
-	accounts           []AccountInfo
-	supported          []int16
-	desiredReward      uint64
-	disableGoMining    bool
-	disableScalaMining bool
-	quorum             int
+	accounts             []AccountInfo
+	genesisDistributions []DistributionItem
+	initialBalance       uint64
+	supported            []int16
+	desiredReward        uint64
+	disableGoMining      bool
+	disableScalaMining   bool
+	quorum               int
 
 	Settings        *settings.BlockchainSettings
 	Features        []FeatureInfo
@@ -62,22 +65,7 @@ func NewBlockchainConfig(options ...BlockchainOption) (*BlockchainConfig, error)
 		return nil, errors.Wrap(err, "failed to create blockchain configuration")
 	}
 
-	// Generate new genesis block.
-	ts := safeNow()
-	txs, acs, err := makeTransactionAndKeyPairs(gs, ts)
-	if err != nil {
-		return nil, err
-	}
-	bt, err := calcInitialBaseTarget(gs)
-	if err != nil {
-		return nil, err
-	}
-	b, err := genesis_generator.GenerateGenesisBlock(gs.Scheme, txs, bt, ts)
-	if err != nil {
-		return nil, err
-	}
 	bs := settings.MustDefaultCustomSettings()
-	bs.Genesis = *b
 	bs.AddressSchemeCharacter = gs.Scheme
 	bs.AverageBlockDelaySeconds = gs.AverageBlockDelay
 	bs.MinBlockTime = gs.MinBlockTime
@@ -99,7 +87,6 @@ func NewBlockchainConfig(options ...BlockchainOption) (*BlockchainConfig, error)
 
 	cfg := &BlockchainConfig{
 		Settings:      bs,
-		accounts:      acs,
 		desiredReward: defaultDesiredBlockReward,
 		quorum:        defaultQuorum,
 	}
@@ -114,7 +101,47 @@ func NewBlockchainConfig(options ...BlockchainOption) (*BlockchainConfig, error)
 			return nil, errors.Wrap(optErr, "failed to create blockchain configuration")
 		}
 	}
+
+	// Generate new genesis block, options can add genesis distributions.
+	gs.Distributions = append(gs.Distributions, cfg.genesisDistributions...)
+	if gErr := cfg.generateGenesis(gs); gErr != nil {
+		return nil, errors.Wrap(gErr, "failed to create blockchain configuration")
+	}
 	return cfg, nil
+}
+
+func (c *BlockchainConfig) generateGenesis(gs *GenesisSettings) error {
+	seeds := make(map[string]struct{}, len(gs.Distributions))
+	for _, d := range gs.Distributions {
+		if _, ok := seeds[d.SeedText]; ok {
+			return errors.Errorf("duplicate seed text %q of genesis distribution", d.SeedText)
+		}
+		seeds[d.SeedText] = struct{}{}
+	}
+	ts := safeNow()
+	txs, acs, err := makeTransactionAndKeyPairs(gs, ts)
+	if err != nil {
+		return err
+	}
+	var total uint64
+	for _, tx := range txs {
+		total, err = common.AddInt(total, tx.Amount)
+		if err != nil {
+			return errors.Wrap(err, "failed to calculate initial balance")
+		}
+	}
+	bt, err := calcInitialBaseTarget(gs)
+	if err != nil {
+		return err
+	}
+	b, err := genesis_generator.GenerateGenesisBlock(gs.Scheme, txs, bt, ts)
+	if err != nil {
+		return err
+	}
+	c.Settings.Genesis = *b
+	c.accounts = acs
+	c.initialBalance = total
+	return nil
 }
 
 // UpdatePreactivatedFeatures checks and inserts new preactivated features in BlockchainConfig.
@@ -143,6 +170,11 @@ func (c *BlockchainConfig) SupportedFeaturesString() string {
 		ss[i] = strconv.FormatInt(int64(s), 10)
 	}
 	return strings.Join(ss, ",")
+}
+
+// InitialBalanceString returns the sum of the amounts of all genesis transactions.
+func (c *BlockchainConfig) InitialBalanceString() string {
+	return strconv.FormatUint(c.initialBalance, 10)
 }
 
 func (c *BlockchainConfig) DesiredBlockRewardString() string {

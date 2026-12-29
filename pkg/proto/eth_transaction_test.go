@@ -254,3 +254,60 @@ func TestEthereumInvokeScriptTxKind_ValidateCallData(t *testing.T) {
 		})
 	}
 }
+
+// TestEthereumTransactionValidateRejectsAnotherChainID checks that an Ethereum transaction with another chain ID
+// is rejected unconditionally. Scala does it only with `Blockchain.strictEthSignatureChecks` on, but every
+// such transaction on the Waves networks would fail it, so Gowaves has always rejected them.
+func TestEthereumTransactionValidateRejectsAnotherChainID(t *testing.T) {
+	data, err := DecodeFromHexString(legacyTxTransfer) // Ethereum mainnet transaction, chain ID 1
+	require.NoError(t, err)
+	var tx EthereumTransaction
+	require.NoError(t, tx.DecodeCanonical(data))
+	require.Zero(t, tx.ChainId().Cmp(big.NewInt(1)))
+
+	_, err = tx.Validate(TransactionValidationParams{Scheme: TestNetScheme, CheckVersion: true})
+	assert.EqualError(t, err, "Address belongs to another network: expected: 84(T), actual: 1(\x01)")
+}
+
+// TestEthereumTransactionVerifyRejectsNonCanonicalSignature checks that an Ethereum transaction signature with
+// the upper range S value (ECDSA malleability) is rejected unconditionally. Scala does it only with
+// `Blockchain.strictEthSignatureChecks` on, Gowaves has always rejected such signatures.
+func TestEthereumTransactionVerifyRejectsNonCanonicalSignature(t *testing.T) {
+	data, err := DecodeFromHexString(legacyTxTransfer)
+	require.NoError(t, err)
+
+	var canonical EthereumTransaction
+	require.NoError(t, canonical.DecodeCanonical(data))
+	pk, err := canonical.Verify()
+	require.NoError(t, err)
+
+	var malleable EthereumTransaction
+	require.NoError(t, malleable.DecodeCanonical(data))
+	inner, ok := malleable.inner.(*EthereumLegacyTx)
+	require.True(t, ok)
+	require.LessOrEqual(t, inner.S.Cmp(secp256k1halfN), 0, "original S must be canonical")
+	// (R, N-S) with the flipped recovery ID is the same signature in its other, non-canonical form.
+	inner.S = new(big.Int).Sub(secp256k1N, inner.S)
+	switch inner.V.Uint64() {
+	case 37:
+		inner.V = big.NewInt(38)
+	case 38:
+		inner.V = big.NewInt(37)
+	default:
+		require.FailNow(t, "unexpected V value", "V=%s", inner.V.String())
+	}
+	_, err = malleable.Verify()
+	require.ErrorIs(t, err, ErrInvalidSig)
+
+	// Sanity check: without the malleability check the flipped signature recovers the same key.
+	recID := byte(inner.V.Uint64() - 37)
+	var sig [EthereumSignatureLength]byte
+	inner.R.FillBytes(sig[:32])
+	inner.S.FillBytes(sig[32:64])
+	sig[64] = recID
+	signer := MakeEthereumSigner(malleable.ChainId())
+	hash := signer.Hash(&malleable)
+	recovered, err := crypto.ECDSARecoverPublicKey(hash[:], sig[:])
+	require.NoError(t, err)
+	assert.Equal(t, pk.SerializeXYCoordinates(), (*EthereumPublicKey)(recovered).SerializeXYCoordinates())
+}

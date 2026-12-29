@@ -2778,6 +2778,66 @@ func (_c *MockState_IsAssetExist_Call) RunAndReturn(run func(assetID proto.Asset
 	return _c
 }
 
+// IsProvenInferenceActiveAtHeight provides a mock function for the type MockState
+func (_mock *MockState) IsProvenInferenceActiveAtHeight(height proto.Height) (bool, error) {
+	ret := _mock.Called(height)
+
+	if len(ret) == 0 {
+		panic("no return value specified for IsProvenInferenceActiveAtHeight")
+	}
+
+	var r0 bool
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(proto.Height) (bool, error)); ok {
+		return returnFunc(height)
+	}
+	if returnFunc, ok := ret.Get(0).(func(proto.Height) bool); ok {
+		r0 = returnFunc(height)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+	if returnFunc, ok := ret.Get(1).(func(proto.Height) error); ok {
+		r1 = returnFunc(height)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockState_IsProvenInferenceActiveAtHeight_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'IsProvenInferenceActiveAtHeight'
+type MockState_IsProvenInferenceActiveAtHeight_Call struct {
+	*mock.Call
+}
+
+// IsProvenInferenceActiveAtHeight is a helper method to define mock.On call
+//   - height proto.Height
+func (_e *MockState_Expecter) IsProvenInferenceActiveAtHeight(height any) *MockState_IsProvenInferenceActiveAtHeight_Call {
+	return &MockState_IsProvenInferenceActiveAtHeight_Call{Call: _e.mock.On("IsProvenInferenceActiveAtHeight", height)}
+}
+
+func (_c *MockState_IsProvenInferenceActiveAtHeight_Call) Run(run func(height proto.Height)) *MockState_IsProvenInferenceActiveAtHeight_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 proto.Height
+		if args[0] != nil {
+			arg0 = args[0].(proto.Height)
+		}
+		run(
+			arg0,
+		)
+	})
+	return _c
+}
+
+func (_c *MockState_IsProvenInferenceActiveAtHeight_Call) Return(b bool, err error) *MockState_IsProvenInferenceActiveAtHeight_Call {
+	_c.Call.Return(b, err)
+	return _c
+}
+
+func (_c *MockState_IsProvenInferenceActiveAtHeight_Call) RunAndReturn(run func(height proto.Height) (bool, error)) *MockState_IsProvenInferenceActiveAtHeight_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // LastFinalizedBlock provides a mock function for the type MockState
 func (_mock *MockState) LastFinalizedBlock() (*proto.BlockHeader, error) {
 	ret := _mock.Called()
@@ -5211,6 +5271,66 @@ func (_c *MockState_ValidateNextTx_Call) Return(atomicSnapshots []proto.AtomicSn
 }
 
 func (_c *MockState_ValidateNextTx_Call) RunAndReturn(run func(tx proto.Transaction, currentTimestamp uint64, parentTimestamp uint64, blockVersion proto.BlockVersion, acceptFailed bool) ([]proto.AtomicSnapshot, error)) *MockState_ValidateNextTx_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// VotesForFeatureElection provides a mock function for the type MockState
+func (_mock *MockState) VotesForFeatureElection(height proto.Height) (uint64, error) {
+	ret := _mock.Called(height)
+
+	if len(ret) == 0 {
+		panic("no return value specified for VotesForFeatureElection")
+	}
+
+	var r0 uint64
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(proto.Height) (uint64, error)); ok {
+		return returnFunc(height)
+	}
+	if returnFunc, ok := ret.Get(0).(func(proto.Height) uint64); ok {
+		r0 = returnFunc(height)
+	} else {
+		r0 = ret.Get(0).(uint64)
+	}
+	if returnFunc, ok := ret.Get(1).(func(proto.Height) error); ok {
+		r1 = returnFunc(height)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockState_VotesForFeatureElection_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'VotesForFeatureElection'
+type MockState_VotesForFeatureElection_Call struct {
+	*mock.Call
+}
+
+// VotesForFeatureElection is a helper method to define mock.On call
+//   - height proto.Height
+func (_e *MockState_Expecter) VotesForFeatureElection(height any) *MockState_VotesForFeatureElection_Call {
+	return &MockState_VotesForFeatureElection_Call{Call: _e.mock.On("VotesForFeatureElection", height)}
+}
+
+func (_c *MockState_VotesForFeatureElection_Call) Run(run func(height proto.Height)) *MockState_VotesForFeatureElection_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 proto.Height
+		if args[0] != nil {
+			arg0 = args[0].(proto.Height)
+		}
+		run(
+			arg0,
+		)
+	})
+	return _c
+}
+
+func (_c *MockState_VotesForFeatureElection_Call) Return(v uint64, err error) *MockState_VotesForFeatureElection_Call {
+	_c.Call.Return(v, err)
+	return _c
+}
+
+func (_c *MockState_VotesForFeatureElection_Call) RunAndReturn(run func(height proto.Height) (uint64, error)) *MockState_VotesForFeatureElection_Call {
 	_c.Call.Return(run)
 	return _c
 }

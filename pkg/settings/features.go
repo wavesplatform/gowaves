@@ -31,11 +31,14 @@ const (
 	ecrecoverFix                    // 24, intentionally package private
 	DeterministicFinality           // 25 Deterministic Finality and RideV9
 	AdjustedBlockRewardDistribution // 26
+	ProvenInference                 // 27 Ride V10, Finality, Work Boost, 30 WAVES block reward, voting threshold
+)
 
-	continuationTransaction // 27, reserved by the Scala node, not exposed, intentionally package private
-	leaseExpiration         // 28, reserved by the Scala node, not exposed, intentionally package private
-
-	InvokeExpression // 29
+// Feature IDs with explicit values. IDs 28 and 29 are not used: these features were merged into feature 27.
+const (
+	leaseExpiration         Feature = 30 // reserved by the Scala node, not exposed, intentionally package private
+	continuationTransaction Feature = 31 // reserved by the Scala node, not exposed, intentionally package private
+	InvokeExpression        Feature = 32
 )
 
 type FeatureInfo struct {
@@ -43,6 +46,8 @@ type FeatureInfo struct {
 	Description string
 }
 
+// FeaturesInfo describes the known features. The node stops at the activation of a feature that is not implemented and
+// doesn't vote for it.
 var FeaturesInfo = map[Feature]FeatureInfo{
 	SmallerMinimalGeneratingBalance: {true, "Minimum Generating Balance of 1000 WAVES"},
 	NG:                              {true, "NG Protocol"},
@@ -70,8 +75,9 @@ var FeaturesInfo = map[Feature]FeatureInfo{
 	ecrecoverFix:                    {true, "Fixed ecrecover function"},
 	DeterministicFinality:           {true, "Deterministic Finality and Ride V9"},
 	AdjustedBlockRewardDistribution: {true, "Adjusted Block Reward Distribution"},
-	continuationTransaction:         {false, "Continuation Transaction"},
+	ProvenInference:                 {true, "RIDE V10, Proven Inference and Finality Improvements"},
 	leaseExpiration:                 {false, "Lease Expiration"},
+	continuationTransaction:         {false, "Continuation Transaction"},
 	InvokeExpression:                {false, "InvokeExpression"},
 }
 

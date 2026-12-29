@@ -18,15 +18,16 @@ func TestRideVersionsCoverage(t *testing.T) {
 	// Its purpose is to draw attention to other tests in this file
 	// that must be reviewed and updated after introducing a new Ride version.
 	covered := map[ast.LibraryVersion]struct{}{
-		ast.LibV1: {},
-		ast.LibV2: {},
-		ast.LibV3: {},
-		ast.LibV4: {},
-		ast.LibV5: {},
-		ast.LibV6: {},
-		ast.LibV7: {},
-		ast.LibV8: {},
-		ast.LibV9: {},
+		ast.LibV1:  {},
+		ast.LibV2:  {},
+		ast.LibV3:  {},
+		ast.LibV4:  {},
+		ast.LibV5:  {},
+		ast.LibV6:  {},
+		ast.LibV7:  {},
+		ast.LibV8:  {},
+		ast.LibV9:  {},
+		ast.LibV10: {},
 	}
 
 	for v := ast.LibV1; v <= ast.CurrentMaxLibraryVersion(); v++ {
