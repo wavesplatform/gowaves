@@ -3681,3 +3681,51 @@ func TestScriptActionToObjectFields(t *testing.T) {
 		})
 	}
 }
+
+func TestScriptTransferToTransferTransactionObjectFields(t *testing.T) {
+	const (
+		amount    = 12345
+		timestamp = 1599565088614
+	)
+	var (
+		sender    = newTestAccount(t, "sender")
+		recipient = newTestAccount(t, "recipient")
+		assetID   = crypto.MustDigestFromBase58("WmryL34P6UwwUphNbhjBRwiCWxX15Nf5D8T7AmQY7yx")
+		asset     = *proto.NewOptionalAssetFromDigest(assetID)
+		txID      = crypto.MustDigestFromBase58("DHgwrRvVyqJsepd32YbBqUeDH4GJ1N984X8QoekjgH8J")
+	)
+	for _, tc := range []struct {
+		name string
+		make func() (*proto.FullScriptTransfer, error)
+	}{
+		{"Transfer", func() (*proto.FullScriptTransfer, error) {
+			a := &proto.TransferScriptAction{Recipient: recipient.recipient(), Amount: amount, Asset: asset}
+			return proto.NewFullScriptTransfer(a, sender.address(), sender.publicKey(), &txID, timestamp)
+		}},
+		{"AttachedPayment", func() (*proto.FullScriptTransfer, error) {
+			a := &proto.AttachedPaymentScriptAction{Recipient: recipient.recipient(), Amount: amount, Asset: asset}
+			return proto.NewFullScriptTransferFromPaymentAction(a, sender.address(), sender.publicKey(), &txID, timestamp)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr, err := tc.make()
+			require.NoError(t, err)
+			obj := scriptTransferToTransferTransactionObject(tr)
+			assert.Equal(t, "TransferTransaction", obj.instanceOf())
+			get := func(name string) rideType {
+				v, gErr := obj.get(name)
+				require.NoError(t, gErr)
+				return v
+			}
+			pk := sender.publicKey()
+			// Amount and timestamp are both integers, so swapping them goes unnoticed by the compiler.
+			assert.Equal(t, rideInt(amount), get(amountField))
+			assert.Equal(t, rideInt(timestamp), get(timestampField))
+			assert.Equal(t, rideByteVector(assetID[:]), get(assetIDField))
+			assert.Equal(t, rideByteVector(txID[:]), get(idField))
+			assert.Equal(t, rideByteVector(pk[:]), get(senderPublicKeyField))
+			assert.Equal(t, rideAddress(sender.address()), get(senderField))
+			assert.Equal(t, rideAddress(recipient.address()), get(recipientField))
+		})
+	}
+}

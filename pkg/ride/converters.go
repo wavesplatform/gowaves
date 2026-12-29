@@ -1428,8 +1428,8 @@ func scriptTransferToTransferTransactionObject(st *proto.FullScriptTransfer) rid
 		recipientToObject(st.Recipient),
 		st.ID.Bytes(),
 		common.Dup(st.SenderPK.Bytes()),
-		rideInt(st.Amount),
 		rideInt(st.Timestamp),
+		rideInt(st.Amount), //nolint:gosec // Unchanged conversion, the amount is taken from int64 amount of the action.
 		rideAddress(st.Sender),
 	)
 }
