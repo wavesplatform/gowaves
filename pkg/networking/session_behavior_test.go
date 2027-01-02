@@ -711,6 +711,9 @@ func TestMaxMessageSize(t *testing.T) {
 		writeAll(t, peer, []byte("hello"))
 		h.expect(t, evHandshake)
 		writeAll(t, peer, header(payloadSize))
+		// Remove the write deadline set by writeAll: writing of the payload may take longer than eventTimeout,
+		// the time of the transfer is limited only by the timeout below.
+		require.NoError(t, peer.SetWriteDeadline(time.Time{}))
 		go func() {
 			chunk := make([]byte, 1<<20)
 			for range payloadSize / len(chunk) {
